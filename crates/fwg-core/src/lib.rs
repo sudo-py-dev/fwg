@@ -12,7 +12,7 @@ mod value;
 pub use app::{
     AppError, AppName, AppProfile, Apps, Expanded, PortSpec, SHIPPED_APPS_DIR, expand_app, uses_app,
 };
-pub use parse::{ParseError, parse_rule};
+pub use parse::{ParseError, parse_route_rule, parse_rule};
 pub use rule::{Action, Direction, Endpoint, Rule, RuleError, RuleParts, RulePartsError};
 pub use ruleset::{
     Added, Defaults, FORMAT_VERSION, Policy, RoutedPolicy, RuleNumber, RuleSet, RuleSetError,
