@@ -14,7 +14,7 @@ mod test_filter;
 
 use std::fs::DirBuilder;
 use std::io::{IsTerminal, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -144,12 +144,22 @@ fn test_filter(dirs: &[PathBuf], filter: &str, log: &Path, verbose: bool) -> Res
     Ok(())
 }
 
-async fn daemon(paths: Paths, watchers: Vec<fwg_watch::Watcher>) -> Result<()> {
+/// Creates `dir` (and parents) and makes sure only its owner can enter it.
+///
+/// `DirBuilder::mode` applies only to a directory made just now, so a directory that
+/// already existed with wider permissions (the database lives in it) is tightened too.
+fn private_dir(dir: &Path) -> Result<()> {
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&paths.state_dir)
-        .with_context(|| format!("cannot create {}", paths.state_dir.display()))?;
+        .create(dir)
+        .with_context(|| format!("cannot create {}", dir.display()))?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("cannot set permissions on {}", dir.display()))
+}
+
+async fn daemon(paths: Paths, watchers: Vec<fwg_watch::Watcher>) -> Result<()> {
+    private_dir(&paths.state_dir)?;
     let store = TursoStore::open(&paths.database())
         .await
         .with_context(|| format!("cannot open {}", paths.database().display()))?;
@@ -254,5 +264,28 @@ async fn check_rollback(config: &ConfigDir, nft: &Nft, last_error: &mut Option<S
                 *last_error = Some(message);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mode(dir: &Path) -> u32 {
+        std::fs::metadata(dir).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn state_dir_is_private_when_new_and_when_it_existed() {
+        let root = tempfile::tempdir().unwrap();
+        let new = root.path().join("a/b");
+        private_dir(&new).unwrap();
+        assert_eq!(mode(&new), 0o700);
+
+        let old = root.path().join("old");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).unwrap();
+        private_dir(&old).unwrap();
+        assert_eq!(mode(&old), 0o700);
     }
 }
