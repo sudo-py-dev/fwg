@@ -509,4 +509,58 @@ mod tests {
             assert!(toml::from_str::<One>(&text).is_err(), "accepted {bad:?}");
         }
     }
+
+    #[test]
+    fn random_words_never_panic_and_stay_valid() {
+        const WORDS: &[&str] = &[
+            "out",
+            "in",
+            "on",
+            "from",
+            "to",
+            "port",
+            "comment",
+            "eth0",
+            "a/b",
+            "80/tcp",
+            "53/udp",
+            "0/tcp",
+            "99999/tcp",
+            "10.0.0.5",
+            "fd00::5",
+            "127.0.0.1",
+            "::",
+            "any",
+            "10.0.0.0/8",
+            "fd00::/8",
+            "x y",
+            "\"",
+            "",
+            "--confirm",
+        ];
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            usize::try_from(state >> 33).unwrap()
+        };
+        for _ in 0..20_000 {
+            let n = next() % 8;
+            let words: Vec<&str> = (0..n).map(|_| WORDS[next() % WORDS.len()]).collect();
+            for rule in [parse_masquerade(&words), parse_forward(&words)]
+                .into_iter()
+                .flatten()
+            {
+                // Whatever parses is storable: it survives a trip through the file format.
+                #[derive(Serialize, Deserialize)]
+                struct One {
+                    nat: Vec<NatRule>,
+                }
+                let one = One { nat: vec![rule] };
+                let again: One = toml::from_str(&toml::to_string(&one).unwrap()).unwrap();
+                assert_eq!(again.nat, one.nat, "{words:?}");
+            }
+        }
+    }
 }
