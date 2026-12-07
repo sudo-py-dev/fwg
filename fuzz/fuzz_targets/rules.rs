@@ -1,8 +1,8 @@
-//! Exercise CLI rule parsing and the documented argument round trip.
+//! Exercise CLI rule parsing, for plain and route rules, and the documented argument round trip.
 #![no_main]
 #![forbid(unsafe_code)]
 
-use fwg_core::{Action, parse_rule};
+use fwg_core::{Action, parse_route_rule, parse_rule};
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|input: &[u8]| {
@@ -12,6 +12,9 @@ fuzz_target!(|input: &[u8]| {
         for action in [Action::Allow, Action::Deny, Action::Reject, Action::Limit] {
             if let Ok(rule) = parse_rule(action, &args) {
                 assert_eq!(parse_rule(action, &rule.to_args()), Ok(rule));
+            }
+            if let Ok(rule) = parse_route_rule(action, &args) {
+                assert_eq!(parse_route_rule(action, &rule.to_args()), Ok(rule));
             }
         }
     }

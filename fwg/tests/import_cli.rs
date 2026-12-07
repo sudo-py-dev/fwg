@@ -98,7 +98,7 @@ fn ufw_dry_run_shows_and_changes_nothing() {
     let out = stdout(&mut s.ufw(false));
     assert!(
         out.starts_with(&format!(
-            "Read {}: 4 rule(s); ufw is disabled.",
+            "Read {}: 5 rule(s); ufw is disabled.",
             s.path("ufw").display()
         )),
         "{out}"
@@ -109,7 +109,7 @@ fn ufw_dry_run_shows_and_changes_nothing() {
         "  fwg allow proto tcp from 10.0.0.0/8 to any port 5432 comment \"office db\"\n",
         "  fwg allow from 2001:db8::/32\n",
         "Default incoming policy: reject\n",
-        "route (forwarding) rules are not supported yet",
+        "  fwg route allow in on eth0 out on eth1 proto tcp to 10.0.0.0/8 port 443\n",
         "Nothing was changed.",
     ] {
         assert!(out.contains(line), "missing {line:?} in:\n{out}");
@@ -122,16 +122,18 @@ fn ufw_apply_imports_once() {
     let s = Setup::new();
     let out = stdout(&mut s.ufw(true));
     assert!(
-        out.contains("Imported 4 rule(s) (0 already there)."),
+        out.contains("Imported 5 rule(s) (0 already there)."),
         "{out}"
     );
     let rules = fs::read_to_string(s.path("fwg/rules.toml")).unwrap();
     assert!(rules.contains("incoming = \"reject\""), "{rules}");
     assert!(rules.contains("logging = true"), "{rules}");
     assert!(rules.contains("comment = \"office db\""), "{rules}");
+    assert!(rules.contains("direction = \"route\""), "{rules}");
+    assert!(rules.contains("out_interface = \"eth1\""), "{rules}");
     let again = stdout(&mut s.ufw(true));
     assert!(
-        again.contains("Imported 0 rule(s) (4 already there)."),
+        again.contains("Imported 0 rule(s) (5 already there)."),
         "{again}"
     );
 }

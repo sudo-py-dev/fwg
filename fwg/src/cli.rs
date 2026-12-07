@@ -51,6 +51,7 @@ Examples:
   fwg allow from 10.0.0.0/8 to any port 5432 proto tcp comment 'office db'
   fwg limit 22/tcp
   fwg deny out 25
+  fwg route allow in on eth0 out on eth1 to any port 80 proto tcp   # forwarded traffic
   fwg default deny incoming
   fwg enable --confirm 60   # undone in 60 s unless `fwg confirm` runs
   fwg status --numbered
@@ -97,6 +98,11 @@ pub enum Cmd {
         action: ActionArg,
         #[command(flatten)]
         rule: RuleArgs,
+    },
+    /// Rules for traffic this machine forwards between interfaces (`fwg route allow in on eth0 out on eth1`).
+    Route {
+        #[command(subcommand)]
+        command: RouteCmd,
     },
     /// Delete a rule by number (`fwg delete 2`) or by its rule (`fwg delete allow 22/tcp`).
     Delete {
@@ -159,6 +165,42 @@ pub enum Cmd {
         #[command(subcommand)]
         command: JailCmd,
     },
+}
+
+/// `fwg route` subcommands: the rule forms of `allow`, `deny` and `reject`, for forwarded traffic.
+#[derive(Debug, Subcommand)]
+pub enum RouteCmd {
+    /// Allow matching forwarded traffic.
+    Allow(RuleArgs),
+    /// Drop matching forwarded traffic silently.
+    Deny(RuleArgs),
+    /// Refuse matching forwarded traffic and tell the sender.
+    Reject(RuleArgs),
+    /// Not supported for forwarded traffic; says so.
+    #[command(hide = true)]
+    Limit(RuleArgs),
+    /// Insert a route rule before rule number N.
+    Insert {
+        /// Position, as shown by `fwg status --numbered`.
+        position: RuleNumber,
+        /// What to do with matching traffic.
+        action: ActionArg,
+        #[command(flatten)]
+        rule: RuleArgs,
+    },
+}
+
+impl RouteCmd {
+    /// The rule words and the action they go with, for the commands that add a rule.
+    pub fn action_and_words(&self) -> (Action, &[String]) {
+        match self {
+            Self::Allow(r) => (Action::Allow, &r.words),
+            Self::Deny(r) => (Action::Deny, &r.words),
+            Self::Reject(r) => (Action::Reject, &r.words),
+            Self::Limit(r) => (Action::Limit, &r.words),
+            Self::Insert { action, rule, .. } => ((*action).into(), &rule.words),
+        }
+    }
 }
 
 /// `fwg import` sources.
@@ -296,6 +338,7 @@ impl Cmd {
         let words: &[String] = match self {
             Self::Allow(r) | Self::Deny(r) | Self::Reject(r) | Self::Limit(r) => &r.words,
             Self::Insert { rule, .. } => &rule.words,
+            Self::Route { command } => command.action_and_words().1,
             Self::Delete { target } => target,
             _ => return false,
         };
@@ -314,6 +357,7 @@ impl Cmd {
                 | Self::Reject(_)
                 | Self::Limit(_)
                 | Self::Insert { .. }
+                | Self::Route { .. }
                 | Self::Delete { .. }
                 | Self::Default { .. }
                 | Self::Logging { .. }
@@ -354,6 +398,54 @@ mod tests {
 
         assert!(Cli::try_parse_from(["fwg", "allow"]).is_err());
         assert!(Cli::try_parse_from(["fwg", "insert", "0", "allow", "22"]).is_err());
+    }
+
+    #[test]
+    fn parses_route_commands() {
+        let cli = Cli::try_parse_from([
+            "fwg", "route", "allow", "in", "on", "eth0", "out", "on", "eth1", "to", "any", "port",
+            "80",
+        ])
+        .unwrap();
+        let Cmd::Route { command } = &cli.command else {
+            panic!("wrong command")
+        };
+        let (action, words) = command.action_and_words();
+        assert_eq!(action, Action::Allow);
+        assert_eq!(
+            words,
+            [
+                "in", "on", "eth0", "out", "on", "eth1", "to", "any", "port", "80"
+            ]
+        );
+        assert!(cli.command.takes_confirm());
+
+        let cli = Cli::try_parse_from(["fwg", "route", "insert", "2", "deny", "in", "on", "eth0"])
+            .unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::Route {
+                command: RouteCmd::Insert {
+                    action: ActionArg::Deny,
+                    ..
+                }
+            }
+        ));
+
+        assert!(Cli::try_parse_from(["fwg", "route"]).is_err());
+        assert!(Cli::try_parse_from(["fwg", "route", "allow"]).is_err());
+        let cli = Cli::try_parse_from([
+            "fwg",
+            "route",
+            "allow",
+            "in",
+            "on",
+            "eth0",
+            "--confirm",
+            "5",
+        ])
+        .unwrap();
+        assert!(cli.command.misplaced_confirm());
     }
 
     #[test]

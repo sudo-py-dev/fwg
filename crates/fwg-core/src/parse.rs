@@ -8,6 +8,12 @@
 //! ```
 //!
 //! `proto`, `from`, `to` and `comment` may come in any order, each at most once.
+//!
+//! Route (forwarding) rules start with the interfaces instead of a direction:
+//!
+//! ```text
+//! [in on IFACE] [out on IFACE]  then the same as above
+//! ```
 
 use crate::rule::{Action, Direction, Rule, RuleError, RuleParts, RulePartsError};
 use crate::value::{Address, Ports, Protocol, ValueError};
@@ -40,28 +46,52 @@ pub enum ParseError {
 /// # Errors
 /// Returns a [`ParseError`] describing the first problem found.
 pub fn parse_rule<S: AsRef<str>>(action: Action, args: &[S]) -> Result<Rule, ParseError> {
+    parse_any(action, args, false)
+}
+
+/// Parses the words after `route ACTION` into a validated route rule.
+///
+/// # Errors
+/// Returns a [`ParseError`] describing the first problem found.
+pub fn parse_route_rule<S: AsRef<str>>(action: Action, args: &[S]) -> Result<Rule, ParseError> {
+    parse_any(action, args, true)
+}
+
+fn parse_any<S: AsRef<str>>(action: Action, args: &[S], route: bool) -> Result<Rule, ParseError> {
     let mut words = Words::new(args);
     let mut parts = RuleParts {
         action: Some(action),
         ..RuleParts::default()
     };
 
-    match words.peek() {
-        Some("in") => {
+    if route {
+        parts.direction = Direction::Route;
+        if words.peek() == Some("in") {
             words.next();
+            parts.interface = Some(interface_after(&mut words, "in")?);
         }
-        Some("out") => {
+        if words.peek() == Some("out") {
             words.next();
-            parts.direction = Direction::Out;
+            parts.out_interface = Some(interface_after(&mut words, "out")?);
         }
-        _ => {}
-    }
-    if words.peek() == Some("on") {
-        words.next();
-        parts.interface = Some(words.value("on")?.parse()?);
+    } else {
+        match words.peek() {
+            Some("in") => {
+                words.next();
+            }
+            Some("out") => {
+                words.next();
+                parts.direction = Direction::Out;
+            }
+            _ => {}
+        }
+        if words.peek() == Some("on") {
+            words.next();
+            parts.interface = Some(words.value("on")?.parse()?);
+        }
     }
 
-    let mut has_criteria = parts.interface.is_some();
+    let mut has_criteria = parts.interface.is_some() || parts.out_interface.is_some();
     match words.peek() {
         Some(word) if !is_keyword(word) => {
             words.next();
@@ -88,6 +118,18 @@ pub fn parse_rule<S: AsRef<str>>(action: Action, args: &[S]) -> Result<Rule, Par
         // `action` is always set above.
         RulePartsError::MissingAction => ParseError::Empty,
     })
+}
+
+/// `on IFACE`, after `in` or `out` of a route rule.
+fn interface_after<S: AsRef<str>>(
+    words: &mut Words<'_, S>,
+    keyword: &'static str,
+) -> Result<crate::value::Interface, ParseError> {
+    if words.peek() != Some("on") {
+        return Err(ParseError::MissingValue(keyword));
+    }
+    words.next();
+    Ok(words.value("on")?.parse()?)
 }
 
 /// `PORTS[/PROTO]`, e.g. `22`, `22/tcp`, `80,443/tcp`.
@@ -317,6 +359,133 @@ mod tests {
             parse(Action::Limit, "out 22"),
             Err(ParseError::Rule(RuleError::LimitOutgoing))
         );
+    }
+
+    fn route(s: &str) -> Result<Rule, ParseError> {
+        let args: Vec<&str> = s.split_whitespace().collect();
+        parse_route_rule(Action::Allow, &args)
+    }
+
+    #[test]
+    fn route_rules() {
+        let r = route("in on eth0 out on eth1 to any port 80 proto tcp").unwrap();
+        assert_eq!(r.direction(), Direction::Route);
+        assert_eq!(r.interface().unwrap().as_str(), "eth0");
+        assert_eq!(r.out_interface().unwrap().as_str(), "eth1");
+        assert_eq!(r.protocol(), Some(Protocol::Tcp));
+        assert!(r.to().ports.as_ref().unwrap().contains(80));
+
+        let r = route("in on eth0 443/tcp").unwrap();
+        assert!(r.out_interface().is_none());
+        let r = route("out on wg0").unwrap();
+        assert!(r.interface().is_none() && r.out_interface().is_some());
+        assert!(route("from 10.0.0.0/8 to 192.168.1.0/24").is_ok());
+        assert_eq!(
+            r.to_string(),
+            "route allow out on wg0",
+            "route rules print with their keyword"
+        );
+    }
+
+    #[test]
+    fn route_rule_errors() {
+        assert_eq!(route(""), Err(ParseError::Empty));
+        assert_eq!(route("in eth0"), Err(ParseError::MissingValue("in")));
+        assert_eq!(route("in on"), Err(ParseError::MissingValue("on")));
+        assert_eq!(route("out"), Err(ParseError::MissingValue("out")));
+        assert!(route("in on eth0 in on eth1").is_err());
+        assert!(route("out on eth1 in on eth0").is_err(), "in comes first");
+        assert!(route("in on eth0 out on eth1 out on eth2").is_err());
+        assert_eq!(
+            parse_route_rule(Action::Limit, &["in", "on", "eth0"]),
+            Err(ParseError::Rule(RuleError::LimitRoute))
+        );
+        // Plain rules have one interface and no `in on` form.
+        assert!(parse(Action::Allow, "in on eth0 out on eth1").is_err());
+    }
+
+    #[test]
+    fn route_rules_round_trip() {
+        for input in [
+            "in on eth0 out on eth1",
+            "in on eth0 out on eth1 to 10.0.0.5 port 80 proto tcp",
+            "in on eth0",
+            "out on eth1 from 10.0.0.0/8",
+            "from any",
+            "proto udp",
+            "53/udp",
+            "in on eth0 out on eth1 comment lan",
+        ] {
+            for action in [Action::Allow, Action::Deny, Action::Reject] {
+                let args: Vec<&str> = input.split_whitespace().collect();
+                let rule = parse_route_rule(action, &args).unwrap();
+                assert_eq!(
+                    parse_route_rule(action, &rule.to_args()).unwrap(),
+                    rule,
+                    "{input:?}"
+                );
+            }
+        }
+    }
+
+    /// Random word sequences, from a fixed seed: whatever parses must round-trip, and
+    /// nothing may panic. A cheap stand-in for the fuzz target on machines without nightly.
+    #[test]
+    fn random_words_never_panic_and_round_trip() {
+        const VOCAB: &[&str] = &[
+            "in",
+            "out",
+            "on",
+            "eth0",
+            "eth1",
+            "proto",
+            "tcp",
+            "udp",
+            "any",
+            "from",
+            "to",
+            "port",
+            "comment",
+            "22",
+            "80,443",
+            "1024:2048",
+            "10.0.0.0/8",
+            "10.1.2.3",
+            "::1",
+            "2001:db8::/32",
+            "22/tcp",
+            "53/udp",
+            "a b",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (mut plain, mut routed) = (0, 0);
+        for _ in 0..40_000 {
+            let len = usize::try_from(next() % 9).unwrap();
+            let words: Vec<&str> = (0..len)
+                .map(|_| VOCAB[usize::try_from(next()).unwrap() % VOCAB.len()])
+                .collect();
+            for action in [Action::Allow, Action::Deny, Action::Reject, Action::Limit] {
+                if let Ok(rule) = parse_rule(action, &words) {
+                    plain += 1;
+                    assert_eq!(parse_rule(action, &rule.to_args()), Ok(rule), "{words:?}");
+                }
+                if let Ok(rule) = parse_route_rule(action, &words) {
+                    routed += 1;
+                    assert_eq!(
+                        parse_route_rule(action, &rule.to_args()),
+                        Ok(rule),
+                        "{words:?}"
+                    );
+                }
+            }
+        }
+        assert!(plain > 1000 && routed > 1000, "{plain} {routed}");
     }
 
     #[test]
