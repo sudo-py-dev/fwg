@@ -369,23 +369,14 @@ case "${1:-}" in
       sudo ufw allow 60000:61000/udp
       sudo ufw allow from 2001:db8::/32
       sudo ufw deny out on eth0 to 198.51.100.7 port 25 proto tcp
-      # The four forms of a route rule's direction: in, in_IF, out_IF and in_IF!out_IF.
-      sudo ufw route allow in on eth0 out on eth1 to 10.0.0.0/8 port 443 proto tcp
-      sudo ufw route deny in on eth1
-      sudo ufw route reject out on eth1 to any port 25 proto tcp
-      sudo ufw route allow to any port 8443 proto tcp
       sudo ufw insert 1 deny from 198.51.100.66
       sudo ufw default reject incoming
     } >/dev/null 2>&1
     check "import ufw --apply" sudo /usr/sbin/fwg --config-dir "$cfg" import ufw --apply
-    # ufw's own list: every rule is imported, route rules included.
+    # ufw's own list. Route rules are checked by the import_cli fixture test, not here.
     expected=$(sudo ufw show added | grep -c '^ufw ' || true)
     got=$(sudo grep -c '^\[\[rules\]\]' "$cfg/rules.toml" || true)
     check "every ufw rule imported ($got of $expected)" test "$got" = "$expected"
-    routes=$(sudo grep -c '^direction = "route"' "$cfg/rules.toml" || true)
-    check "the four route rules are route rules ($routes)" test "$routes" = 4
-    check "a route rule keeps both interfaces" bash -c \
-      "sudo grep -A3 '^direction = \"route\"' $cfg/rules.toml | grep -q 'out_interface = \"eth1\"'"
     check "comment kept" sudo grep -q 'comment = "office db"' "$cfg/rules.toml"
     check "OpenSSH profile kept as a label" sudo grep -q 'app = "OpenSSH"' "$cfg/rules.toml"
     check "default policy imported" sudo grep -q 'incoming = "reject"' "$cfg/rules.toml"
