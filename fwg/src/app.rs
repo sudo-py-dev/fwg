@@ -17,8 +17,9 @@ use clap::ValueEnum;
 use std::path::PathBuf;
 
 use fwg_core::{
-    Action, Added, Apps, ConfigDir, PendingChange, Rule, RuleNumber, RuleSet, RuleSetError,
-    SHIPPED_APPS_DIR, WriteGuard, expand_app, parse_route_rule, parse_rule, uses_app,
+    Action, Added, Apps, ConfigDir, NatRule, PendingChange, Rule, RuleNumber, RuleSet,
+    RuleSetError, SHIPPED_APPS_DIR, WriteGuard, expand_app, parse_forward, parse_masquerade,
+    parse_route_rule, parse_rule, uses_app,
 };
 use fwg_nft::{Backend, build, roll_back, roll_back_if_due, teardown, unix_now};
 
@@ -341,6 +342,49 @@ impl<B: Backend> App<B> {
         })
     }
 
+    /// `fwg nat masquerade|forward RULE`.
+    pub fn add_nat(&self, kind: NatKind, words: &[String], out: &mut dyn Write) -> Result<()> {
+        let rule = kind.parse(words)?;
+        self.change(out, |set| {
+            Ok(match set.add_nat(rule.clone()) {
+                Added::New(n) => {
+                    let mut text = format!("NAT rule {n} added: {rule}");
+                    if let Some(note) = forwarding_note(&rule, &forwarding_state()) {
+                        text.push('\n');
+                        text.push_str(&note);
+                    }
+                    text
+                }
+                Added::Exists(n) => format!("Skipped: NAT rule {n} is already `{rule}`"),
+            })
+        })
+    }
+
+    /// `fwg nat delete N` or `fwg nat delete KIND RULE`.
+    pub fn delete_nat(&self, target: &[String], out: &mut dyn Write) -> Result<()> {
+        if let [single] = target
+            && let Ok(number) = single.parse::<RuleNumber>()
+        {
+            return self.change(out, |set| {
+                let rule = set.delete_nat(number)?;
+                Ok(format!("NAT rule {number} deleted: {rule}"))
+            });
+        }
+        let Some((first, rest)) = target.split_first() else {
+            bail!("nothing to delete");
+        };
+        let Some(kind) = NatKind::from_word(first) else {
+            bail!(
+                "expected a NAT rule number, or `masquerade` or `forward` and a rule; got `{first}`"
+            );
+        };
+        let rule = kind.parse(rest)?;
+        self.change(out, |set| {
+            let number = set.delete_matching_nat(&rule)?;
+            Ok(format!("NAT rule {number} deleted: {rule}"))
+        })
+    }
+
     /// `fwg default POLICY [DIRECTION]`.
     pub fn default_policy(
         &self,
@@ -519,6 +563,69 @@ impl<B: Backend> App<B> {
         }
         Ok(())
     }
+}
+
+/// The two kinds of NAT rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NatKind {
+    /// `nat masquerade out on eth0`.
+    Masquerade,
+    /// `nat forward 8080/tcp to 10.0.0.5`.
+    Forward,
+}
+
+impl NatKind {
+    fn from_word(word: &str) -> Option<Self> {
+        match word {
+            "masquerade" => Some(Self::Masquerade),
+            "forward" => Some(Self::Forward),
+            _ => None,
+        }
+    }
+
+    fn parse(self, words: &[String]) -> Result<NatRule> {
+        Ok(match self {
+            Self::Masquerade => parse_masquerade(words)?,
+            Self::Forward => parse_forward(words)?,
+        })
+    }
+}
+
+/// What the kernel says about forwarding, as read from `/proc/sys`.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ForwardingState {
+    ipv4: Option<bool>,
+    ipv6: Option<bool>,
+}
+
+fn forwarding_state() -> ForwardingState {
+    let read = |path: &str| {
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|text| text.trim() != "0")
+    };
+    ForwardingState {
+        ipv4: read("/proc/sys/net/ipv4/ip_forward"),
+        ipv6: read("/proc/sys/net/ipv6/conf/all/forwarding"),
+    }
+}
+
+/// A warning when NAT cannot work because the kernel does not forward. fwg never
+/// changes sysctl settings itself.
+pub(crate) fn forwarding_note(rule: &NatRule, state: &ForwardingState) -> Option<String> {
+    let (off, key) = match rule {
+        NatRule::Masquerade { .. } => (state.ipv4 == Some(false), "net.ipv4.ip_forward"),
+        NatRule::Forward { to, .. } if to.is_ipv4() => {
+            (state.ipv4 == Some(false), "net.ipv4.ip_forward")
+        }
+        NatRule::Forward { .. } => (state.ipv6 == Some(false), "net.ipv6.conf.all.forwarding"),
+    };
+    off.then(|| {
+        format!(
+            "Note: the kernel is not forwarding packets ({key} is 0), so this does nothing yet. \
+             fwg does not change it; set it with `sysctl -w {key}=1` and in /etc/sysctl.d."
+        )
+    })
 }
 
 /// Which grammar the words of a rule follow.
@@ -813,6 +920,57 @@ mod tests {
         let out = h.run(|a, o| a.status(true, false, o)).unwrap();
         assert!(!out.contains("fwg default deny routed"), "{out}");
         assert!(out.contains("deny (routed)"), "{out}");
+    }
+
+    #[test]
+    fn nat_rules_reach_the_kernel_and_status() {
+        let h = Harness::new(Environment::default());
+        h.run(|a, o| a.enable(true, o)).unwrap();
+        h.run(|a, o| a.add_nat(NatKind::Masquerade, &words("out on eth0"), o))
+            .unwrap();
+        h.run(|a, o| a.add_nat(NatKind::Forward, &words("2222/tcp to 10.0.0.9 port 22"), o))
+            .unwrap();
+        assert_eq!(h.last_applied(), Some(build(&h.rules())));
+        assert_eq!(h.rules().nat().len(), 2);
+        let out = h.run(|a, o| a.status(false, false, o)).unwrap();
+        assert!(out.contains("[ 1] masquerade out on eth0"), "{out}");
+        assert!(
+            out.contains("[ 2] forward 2222/tcp to 10.0.0.9 port 22"),
+            "{out}"
+        );
+        h.run(|a, o| a.delete_nat(&words("1"), o)).unwrap();
+        h.run(|a, o| a.delete_nat(&words("forward 2222/tcp to 10.0.0.9 port 22"), o))
+            .unwrap();
+        assert_eq!(h.rules().nat().len(), 0);
+        // Plain `delete` never touches NAT rules.
+        h.run(|a, o| a.add_nat(NatKind::Masquerade, &words("out on eth0"), o))
+            .unwrap();
+        assert!(h.run(|a, o| a.delete(&words("1"), o)).is_err());
+        assert_eq!(h.rules().nat().len(), 1);
+    }
+
+    #[test]
+    fn forwarding_note_only_when_the_kernel_does_not_forward() {
+        let masq = parse_masquerade(&words("out on eth0")).unwrap();
+        let v6 = parse_forward(&words("80/tcp to fd00::5")).unwrap();
+        let off = ForwardingState {
+            ipv4: Some(false),
+            ipv6: Some(true),
+        };
+        assert!(
+            forwarding_note(&masq, &off)
+                .unwrap()
+                .contains("net.ipv4.ip_forward")
+        );
+        assert!(forwarding_note(&v6, &off).is_none());
+        let off6 = ForwardingState {
+            ipv4: Some(true),
+            ipv6: Some(false),
+        };
+        assert!(forwarding_note(&v6, &off6).unwrap().contains("ipv6"));
+        assert!(forwarding_note(&masq, &off6).is_none());
+        // Unknown (no /proc) is not a warning.
+        assert!(forwarding_note(&masq, &ForwardingState::default()).is_none());
     }
 
     #[test]

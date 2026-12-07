@@ -52,6 +52,8 @@ Examples:
   fwg limit 22/tcp
   fwg deny out 25
   fwg route allow in on eth0 out on eth1 to any port 80 proto tcp   # forwarded traffic
+  fwg nat masquerade out on eth0 from 10.0.0.0/24   # share this machine's connection
+  fwg nat forward 8080/tcp to 10.0.0.5 port 80      # port forward
   fwg default deny incoming
   fwg enable --confirm 60   # undone in 60 s unless `fwg confirm` runs
   fwg status --numbered
@@ -103,6 +105,11 @@ pub enum Cmd {
     Route {
         #[command(subcommand)]
         command: RouteCmd,
+    },
+    /// NAT: masquerading and port forwarding (`fwg nat masquerade out on eth0`).
+    Nat {
+        #[command(subcommand)]
+        command: NatCmd,
     },
     /// Delete a rule by number (`fwg delete 2`) or by its rule (`fwg delete allow 22/tcp`).
     Delete {
@@ -201,6 +208,26 @@ impl RouteCmd {
             Self::Insert { action, rule, .. } => ((*action).into(), &rule.words),
         }
     }
+}
+
+/// `fwg nat` subcommands. NAT rules have their own numbering, shown by `fwg status`.
+#[derive(Debug, Subcommand)]
+pub enum NatCmd {
+    /// Rewrite the source of traffic leaving by an interface to that interface's address.
+    ///
+    /// Words: `out on IFACE [from NETWORK] [comment TEXT]`. IPv4 only.
+    Masquerade(RuleArgs),
+    /// Send connections that arrive on a port to another address (DNAT).
+    ///
+    /// Words: `[in on IFACE] PORT/PROTO to ADDRESS [port PORT] [comment TEXT]`.
+    Forward(RuleArgs),
+    /// Delete a NAT rule by number (`fwg nat delete 1`) or by its words
+    /// (`fwg nat delete forward 8080/tcp to 10.0.0.5 port 80`).
+    Delete {
+        /// A NAT rule number, or `masquerade` or `forward` followed by the rule.
+        #[arg(required = true, num_args = 1.., allow_hyphen_values = true, value_name = "N | KIND RULE")]
+        target: Vec<String>,
+    },
 }
 
 /// `fwg import` sources.
@@ -339,6 +366,10 @@ impl Cmd {
             Self::Allow(r) | Self::Deny(r) | Self::Reject(r) | Self::Limit(r) => &r.words,
             Self::Insert { rule, .. } => &rule.words,
             Self::Route { command } => command.action_and_words().1,
+            Self::Nat { command } => match command {
+                NatCmd::Masquerade(r) | NatCmd::Forward(r) => &r.words,
+                NatCmd::Delete { target } => target,
+            },
             Self::Delete { target } => target,
             _ => return false,
         };
@@ -358,6 +389,7 @@ impl Cmd {
                 | Self::Limit(_)
                 | Self::Insert { .. }
                 | Self::Route { .. }
+                | Self::Nat { .. }
                 | Self::Delete { .. }
                 | Self::Default { .. }
                 | Self::Logging { .. }
@@ -446,6 +478,40 @@ mod tests {
         ])
         .unwrap();
         assert!(cli.command.misplaced_confirm());
+    }
+
+    #[test]
+    fn parses_nat_commands() {
+        let cli = Cli::try_parse_from(["fwg", "nat", "masquerade", "out", "on", "eth0"]).unwrap();
+        assert!(matches!(
+            &cli.command,
+            Cmd::Nat {
+                command: NatCmd::Masquerade(r)
+            } if r.words == ["out", "on", "eth0"]
+        ));
+        assert!(cli.command.takes_confirm());
+        let cli =
+            Cli::try_parse_from(["fwg", "nat", "forward", "8080/tcp", "to", "10.0.0.5"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Cmd::Nat {
+                command: NatCmd::Forward(_)
+            }
+        ));
+        let cli = Cli::try_parse_from([
+            "fwg",
+            "nat",
+            "delete",
+            "forward",
+            "8080/tcp",
+            "--confirm",
+            "5",
+        ])
+        .unwrap();
+        assert!(cli.command.misplaced_confirm());
+        assert!(Cli::try_parse_from(["fwg", "nat"]).is_err());
+        assert!(Cli::try_parse_from(["fwg", "nat", "masquerade"]).is_err());
+        assert!(Cli::try_parse_from(["fwg", "nat", "snat", "x"]).is_err());
     }
 
     #[test]

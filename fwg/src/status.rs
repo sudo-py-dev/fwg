@@ -19,6 +19,19 @@ pub fn render(set: &RuleSet, loaded: bool, verbose: bool, numbered: bool) -> Str
         out.push('\n');
         out.push_str(&table(set.rules(), numbered));
     }
+    if !set.nat().is_empty() {
+        out.push_str("\nNAT rules:\n");
+        for (i, rule) in set.nat().iter().enumerate() {
+            let note = rule
+                .comment()
+                .map(|c| format!("  # {c}"))
+                .unwrap_or_default();
+            let text = rule.to_string();
+            // The comment is shown after the rule, not inside it.
+            let text = text.split(" comment \"").next().unwrap_or(&text);
+            let _ = writeln!(out, "  [{:2}] {text}{note}", i + 1);
+        }
+    }
     let has_route_rules = set
         .rules()
         .iter()

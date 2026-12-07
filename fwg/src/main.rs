@@ -16,8 +16,8 @@ use clap::Parser;
 use fwg_core::ConfigDir;
 use fwg_nft::{ActiveBan, Backend, Batch, Nft, NftError, TableRef};
 
-use crate::app::App;
-use crate::cli::{AppCmd, Cli, Cmd, ImportCmd, JailCmd, RouteCmd};
+use crate::app::{App, NatKind};
+use crate::cli::{AppCmd, Cli, Cmd, ImportCmd, JailCmd, NatCmd, RouteCmd};
 use crate::client::Client;
 use crate::safety::Environment;
 
@@ -83,6 +83,11 @@ fn run(cli: Cli) -> Result<()> {
                 let (action, words) = other.action_and_words();
                 app.add_route(action, words, out)
             }
+        },
+        Cmd::Nat { command } => match command {
+            NatCmd::Masquerade(rule) => app.add_nat(NatKind::Masquerade, &rule.words, out),
+            NatCmd::Forward(rule) => app.add_nat(NatKind::Forward, &rule.words, out),
+            NatCmd::Delete { target } => app.delete_nat(&target, out),
         },
         Cmd::Delete { target } => app.delete(&target, out),
         Cmd::Default { policy, direction } => app.default_policy(policy, direction, out),
