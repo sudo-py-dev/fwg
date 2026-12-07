@@ -19,6 +19,17 @@ pub fn render(set: &RuleSet, loaded: bool, verbose: bool, numbered: bool) -> Str
         out.push('\n');
         out.push_str(&table(set.rules(), numbered));
     }
+    let has_route_rules = set
+        .rules()
+        .iter()
+        .any(|r| r.direction() == Direction::Route);
+    if has_route_rules && set.defaults.routed == RoutedPolicy::Disabled {
+        out.push_str(
+            "\nRoute rules only apply to the traffic they name: the routed default is \
+             disabled, so other forwarding (Docker, libvirt) is left alone.\n\
+             To block everything else, run `fwg default deny routed`.\n",
+        );
+    }
     out
 }
 
@@ -115,13 +126,17 @@ fn row(number: usize, rule: &Rule, numbered: bool) -> Row {
         // The interface belongs to the local side of the connection.
         let side = match rule.direction() {
             Direction::In => &mut to,
-            Direction::Out => &mut from,
+            Direction::Out | Direction::Route => &mut from,
         };
         let _ = write!(side, " on {iface}");
+    }
+    if let Some(iface) = rule.out_interface() {
+        let _ = write!(to, " on {iface}");
     }
     let direction = match rule.direction() {
         Direction::In => "IN",
         Direction::Out => "OUT",
+        Direction::Route => "FWD",
     };
     Row {
         number: if numbered {

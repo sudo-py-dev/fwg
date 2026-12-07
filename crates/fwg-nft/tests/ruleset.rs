@@ -10,7 +10,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use fwg_core::{Action, Policy, RoutedPolicy, RuleSet, parse_rule};
+use fwg_core::{Action, Policy, RoutedPolicy, RuleSet, parse_route_rule, parse_rule};
 
 fn ruleset(rules: &[(Action, &str)]) -> RuleSet {
     let mut set = RuleSet::default();
@@ -19,6 +19,49 @@ fn ruleset(rules: &[(Action, &str)]) -> RuleSet {
         let words: Vec<&str> = args.split('|').collect();
         set.add(parse_rule(*action, &words).unwrap());
     }
+    set
+}
+
+/// Like [`ruleset`], but every rule is a route rule.
+fn route_ruleset(set: &mut RuleSet, rules: &[(Action, &str)]) {
+    for (action, args) in rules {
+        let words: Vec<&str> = args.split('|').collect();
+        set.add(parse_route_rule(*action, &words).unwrap());
+    }
+}
+
+fn route_rules() -> RuleSet {
+    use Action::{Allow, Deny, Reject};
+    let mut set = ruleset(&[(Allow, "22/tcp")]);
+    route_ruleset(
+        &mut set,
+        &[
+            (Allow, "in|on|eth0|out|on|eth1|comment|lan to wan"),
+            (Deny, "in|on|eth1|out|on|eth0|proto|tcp|to|10.0.0.5|port|22"),
+            (Reject, "out|on|wg0|from|10.0.0.0/8"),
+            (Allow, "in|on|eth0|443/tcp"),
+            (Allow, "from|2001:db8::/32|to|2001:db8:1::/48|port|80,443"),
+        ],
+    );
+    set
+}
+
+fn route_rules_default_deny() -> RuleSet {
+    let mut set = RuleSet::default();
+    set.defaults.routed = RoutedPolicy::Deny;
+    route_ruleset(
+        &mut set,
+        &[(
+            Action::Allow,
+            "in|on|eth0|out|on|eth1|proto|tcp|to|any|port|80",
+        )],
+    );
+    set
+}
+
+fn route_rules_default_reject() -> RuleSet {
+    let mut set = route_rules_default_deny();
+    set.defaults.routed = RoutedPolicy::Reject;
     set
 }
 
@@ -66,6 +109,9 @@ fn scenarios() -> Vec<(&'static str, RuleSet)> {
         ("common_rules", common_rules()),
         ("reject_and_limit", reject_and_limit()),
         ("strict_policies", strict_policies()),
+        ("route_rules", route_rules()),
+        ("route_rules_default_deny", route_rules_default_deny()),
+        ("route_rules_default_reject", route_rules_default_reject()),
     ]
 }
 
@@ -235,4 +281,64 @@ fn nft_teardown_is_idempotent() {
         !text.contains("table inet fwg"),
         "table left behind:\n{text}"
     );
+}
+
+#[test]
+fn nft_loads_route_rules_without_filtering_other_forwarding() {
+    let Some(text) = load(&route_rules()) else {
+        return;
+    };
+    assert_lines(
+        &text,
+        &[
+            "chain forward {",
+            "type filter hook forward priority filter; policy accept;",
+            "iifname \"eth0\" oifname \"eth1\" accept comment \"lan to wan\"",
+            "iifname \"eth1\" oifname \"eth0\" ip daddr 10.0.0.5 tcp dport 22 drop",
+            "oifname \"wg0\" ip saddr 10.0.0.0/8 meta l4proto tcp reject with tcp reset",
+            "oifname \"wg0\" ip saddr 10.0.0.0/8 reject",
+            "iifname \"eth0\" tcp dport 443 accept",
+            "ip6 saddr 2001:db8::/32 ip6 daddr 2001:db8:1::/48 meta l4proto { tcp, udp } th dport { 80, 443 } accept",
+        ],
+    );
+    // The forward chain must not change what no route rule names (Docker, libvirt).
+    let forward = text.split("chain forward {").nth(1).unwrap();
+    let forward = forward.split("chain ").next().unwrap();
+    assert!(
+        !forward.contains("invalid"),
+        "forward must not drop invalid packets by itself:\n{forward}"
+    );
+    assert!(
+        forward.contains("ct state established,related accept"),
+        "{forward}"
+    );
+}
+
+#[test]
+fn nft_loads_route_rules_with_a_routed_default() {
+    let Some(text) = load(&route_rules_default_deny()) else {
+        return;
+    };
+    assert_lines(
+        &text,
+        &[
+            "type filter hook forward priority filter; policy drop;",
+            "iifname \"eth0\" oifname \"eth1\" tcp dport 80 accept",
+        ],
+    );
+    let Some(text) = load(&route_rules_default_reject()) else {
+        return;
+    };
+    let forward = text.split("chain forward {").nth(1).unwrap();
+    assert!(forward.contains("ct state invalid drop"), "{forward}");
+    assert!(forward.contains("reject with tcp reset"), "{forward}");
+}
+
+#[test]
+fn a_route_rule_alone_does_not_make_a_default_routed_policy() {
+    let mut set = RuleSet::default();
+    route_ruleset(&mut set, &[(Action::Deny, "in|on|eth0")]);
+    assert_eq!(set.defaults.routed, RoutedPolicy::Disabled);
+    let text = format!("{:?}", fwg_nft::build(&set));
+    assert!(text.contains("forward"));
 }

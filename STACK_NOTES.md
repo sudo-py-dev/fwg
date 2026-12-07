@@ -119,7 +119,9 @@ Backend rules:
   `default deny outgoing`), DHCP client requests, user `out` rules, reject tail.
 - **Routed traffic defaults to `disabled`: no `forward` chain at all.** A drop in our own
   forward chain would be final even if Docker/libvirt/LXD accept the packet in their
-  tables, so fwg only filters forwarding when the user sets `fwg default deny routed`.
+  tables, so fwg only filters forwarding when the user sets `fwg default deny routed`
+  or adds a route rule (§9.5). With only route rules the chain's policy is `accept`, so
+  they affect nothing but the traffic they name.
 - `reject` rules: TCP gets `reject with tcp reset`, everything else ICMP port-unreachable
   (two nft rules when the rule covers both protocols).
 - `limit` rules: per-rule dynamic sets `limit4_<n>` / `limit6_<n>` (`flags dynamic,timeout`,
@@ -465,7 +467,7 @@ they switch, in PR-sized steps:
 | 3a ✅ | `fwgd --test-filter FILTER [LOG]`: runs a filter (name or file) over a log or stdin and reports failures per pattern and per address, ignored lines, lines from other programs, and the lines that matched nothing. Nothing is banned. | `fail2ban-regex`: the way filters are written and checked. Every new filter in 3c is checked with it. |
 | 3b ✅ | App profiles: `fwg app list`, `fwg app info NAME`, `fwg allow OpenSSH` and ufw's `… to any app NAME`, also for `insert`/`delete`. Profiles are TOML tables (`title`, `description`, `ports = ["80,443/tcp", "443/udp"]`) in `/usr/share/fwg/apps/` (shipped, from `apps/`) and `/etc/fwg/apps/` (local; the first of a name wins, any case). A rule is expanded when added — one rule per port entry — and keeps the profile name as a label shown by `status` (`80,443/tcp (Nginx Full)`); like ufw, editing a profile later does not change existing rules. Profiles are only read when a rule names one (a name never starts with a digit, ports always do), so an unreadable profile directory cannot break `fwg allow 22`. `delete allow 22/tcp` also finds a labelled rule. | `ufw allow OpenSSH`, `ufw app list`. |
 | 3c ✅ | Filters `dovecot`, `postfix-sasl` and `nginx-http-auth`, written from real output of each program in both VMs and tested against it (`crates/fwg-watch/tests/service_filters.rs`), with example jails (`enabled = false`) in `dist/jails.d`. Filters can now say `format = "plain"` to match whole lines of a program's own log file (nginx's `access.log`). The VM test attacks each real server from its own address and expects the ban. Findings in §9.3. | fail2ban's most used jails after sshd. |
-| 3d ✅ | `fwg import ufw` and `fwg import fail2ban` (crate `fwg-import`), dry run unless `--apply`. ufw: each `### tuple ###` line of `user.rules`/`user6.rules` becomes fwg rule words checked by the normal parser; rules for both IP versions are kept once, IPv6-only ones stay in place relative to the shared ones; policies from `/etc/default/ufw`, logging from `ufw.conf`; route rules and protocols other than TCP/UDP are listed as not imported, and ufw's FORWARD DROP is explained, not imported (it would stop Docker, §4). fail2ban: `jail.conf` < `jail.d/*.conf` < `jail.local` < `jail.d/*.local`, key by key, read the way fail2ban 1.0.2 reads them (§9.4); only the enabled jails fwg has filters for, only `maxretry`, `findtime`, `bantime`, `bantime.increment`/`maxtime`, `ignoreip`; values over fwg's limits are clamped with a note; written to a new `jails.d/imported-fail2ban.toml`, never over a file, and a jail already in `jails.d` is shown, not overwritten. Verified in both VMs against ufw's and fail2ban's own reports (`ufw show added`, `fail2ban-client -d`). | Moving an existing machine over without retyping its setup. |
+| 3d ✅ | `fwg import ufw` and `fwg import fail2ban` (crate `fwg-import`), dry run unless `--apply`. ufw: each `### tuple ###` line of `user.rules`/`user6.rules` becomes fwg rule words checked by the normal parser; rules for both IP versions are kept once, IPv6-only ones stay in place relative to the shared ones; policies from `/etc/default/ufw`, logging from `ufw.conf`; protocols other than TCP/UDP are listed as not imported (route rules are imported since Phase 4, §9.5), and ufw's FORWARD DROP is explained, not imported (it would stop Docker, §4). fail2ban: `jail.conf` < `jail.d/*.conf` < `jail.local` < `jail.d/*.local`, key by key, read the way fail2ban 1.0.2 reads them (§9.4); only the enabled jails fwg has filters for, only `maxretry`, `findtime`, `bantime`, `bantime.increment`/`maxtime`, `ignoreip`; values over fwg's limits are clamped with a note; written to a new `jails.d/imported-fail2ban.toml`, never over a file, and a jail already in `jails.d` is shown, not overwritten. Verified in both VMs against ufw's and fail2ban's own reports (`ufw show added`, `fail2ban-client -d`). | Moving an existing machine over without retyping its setup. |
 | 3e ✅ | `.deb` packages for `fwg` (CLI + `fwg.service`) and `fwgd` (daemon, unit, filters, jail defaults as conffiles), built by a script with `dpkg-deb`, installed and smoke-tested in the VMs. | `apt install ufw fail2ban`. |
 
 The packages use Debian version `0.1.0~alpha.1`. The Ubuntu 24.04 build requires
@@ -482,8 +484,6 @@ firewall and jail configuration.
 
 Decided against for now:
 
-- **Route/forward rules (`ufw route`)**: fwg has the `routed` default policy; per-rule
-  forwarding needs care around Docker/libvirt tables (§4) and gets its own step later.
 - **Raw nft hooks (`before.rules`/`after.rules`)**: users can load their own nft table
   next to `inet fwg`; fwg does not need to splice text into its own.
 - **fail2ban actions (mail, custom scripts)**: running scripts as root on log input is a
@@ -514,7 +514,8 @@ safe because journal entries from login users are dropped (§5).
 ### 9.4 How ufw and fail2ban store their settings (verified 2026-11-19, ufw 0.36.2, fail2ban 1.0.2)
 
 - ufw writes one `### tuple ### ACTION PROTO DPORT DST SPORT SRC [DAPP SAPP] DIR[_IFACE] [comment=HEX]`
-  line per rule; route rules are `route:ACTION … in_IF!out_IF`; logged rules have actions
+  line per rule; route rules are `route:ACTION …` with the direction `in`, `in_IF`,
+  `out_IF` or `in_IF!out_IF` (imported since Phase 4, §9.5); logged rules have actions
   like `allow_log`. Rules without addresses appear in both `user.rules` and `user6.rules`.
   `ufw show added` lists rules in the order they were added, which the files do not record:
   fwg places IPv6-only rules after the last shared rule they follow, which filters the same.
@@ -526,6 +527,57 @@ safe because journal entries from login users are dropped (§5).
 - fail2ban's own `nginx-http-auth` reads `error.log`, which §9.3 shows can be forged; the
   importer points the jail at `access.log`. `recidive` has no fwg counterpart
   (`ban_time_increment` does the job per jail).
+
+## 9.5 Phase 4: route rules and NAT
+
+Two parts, one PR each.
+
+### Part 1: route rules (ufw-style `fwg route …`)
+
+```text
+fwg route allow|deny|reject [in on IF] [out on IF] [PORTS[/PROTO] | [proto P] [from A [port P]] [to A [port P]]] [comment TEXT]
+fwg route insert N allow|deny|reject …
+fwg delete route allow|deny|reject …       (or `fwg delete N`)
+```
+
+- **Model.** A route rule is a rule with `direction = "route"`, `interface` (where the
+  traffic arrives, `in on`) and `out_interface` (where it leaves, `out on`). Every other
+  field is shared with plain rules, so the same address, port, protocol and comment
+  syntax works. `out_interface` is refused on any other direction. `limit` is refused on
+  route rules: it counts connections to this machine, and forwarded traffic is not that.
+  Old `rules.toml` files load unchanged (the new key is optional).
+- **Printing.** A route rule prints as `route allow …`, so what `status`, `delete N`
+  and `import` print can be typed back. `status` shows `ALLOW FWD`, the arrival
+  interface on the From side and the leaving interface on the To side.
+- **Nft.** Route rules go in `chain forward`, in rule order, with `iifname` for `in on` and
+  `oifname` for `out on`. Reject is built as for input: a TCP reset for TCP, ICMP
+  port-unreachable for the rest.
+- **Docker, libvirt and LXD (see §4).** The forward chain exists when `default … routed`
+  is not `disabled` or a route rule exists.
+  - With the routed default `disabled`: policy `accept`; only `ct state established,related
+    accept` and the route rules are in it. Invalid packets are not dropped, so traffic no
+    route rule names is exactly as before fwg. An accept in this chain cannot override another
+    table's drop, so `route allow` only matters with `default deny|reject routed`. `status`
+    says so.
+  - With `default deny|reject routed`: policy `drop`, the usual tracking rules, route rules,
+    then the reject tail. This is the one mode that can stop Docker traffic, and only by
+    the user's choice.
+  - ✅ Verified with real traffic (`fwg/tests/netns/route.sh`): another table's forward chain
+    with policy `drop` keeps forwarding what it accepts when fwg has route rules, and a
+    route deny only blocks what it names.
+- **ufw import.** All four tuple forms (`in`, `in_IF`, `out_IF`, `in_IF!out_IF`) become route
+  rules. ufw's tuple order is `ACTION PROTO DPORT DST SPORT SRC`, so a tuple's destination
+  is the rule's `to`. A route rule and a plain rule with the same words stay two rules.
+  `route:limit` and unknown directions are listed as not imported, with the reason.
+- **Tests.** Unit tests for the model, the parser (plus a seeded random round trip), the
+  builder (JSON snapshots `ruleset__route_rules*.snap`, loaded into real `nft`), the CLI,
+  `status` and the importer; `fwg/tests/netns/route.sh` forwards real TCP and UDP
+  (IPv4 and IPv6) between two namespaces through a router namespace; the `rules` and
+  `import` VM checks in `vm/guest-checks.sh`; the `rules` fuzz target also parses route rules.
+
+### Part 2: NAT
+
+Not built yet. Masquerade and port forwarding, in their own PR.
 
 ## 10. Licence
 

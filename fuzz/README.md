@@ -1,6 +1,6 @@
 # Parser fuzzing
 
-The fuzz workspace exercises the pure CLI rule, journald JSON and syslog parsers.
+The fuzz workspace exercises the pure CLI rule (plain and route rules), journald JSON and syslog parsers.
 The rule target checks that accepted rules round-trip through their canonical CLI
 arguments. The syslog target checks that the returned message is a suffix of the
 input and the program name is nonempty. The journal target passes arbitrary bytes
