@@ -12,8 +12,11 @@
 //!   ct state established,related accept · ct state invalid drop · oif lo accept
 //!   icmpv6 accept (neighbour discovery) · DHCP/DHCPv6 client requests accept
 //!   user rules (direction out) · [reject tail]
-//! forward only when defaults.routed is not "disabled"
-//!   ct state established,related accept · ct state invalid drop · [reject tail]
+//! forward only when defaults.routed is not "disabled" or a route rule exists
+//!   ct state established,related accept · ct state invalid drop · route rules
+//!   · [reject tail]
+//!   With routed "disabled" the chain policy is accept and invalid packets are not
+//!   dropped, so only what a route rule names is affected.
 //! ```
 
 use fwg_core::{
@@ -64,14 +67,26 @@ pub fn build(set: &RuleSet) -> Batch {
     b.chain("input", Hook::Input, chain_policy(set.defaults.incoming));
     b.chain("output", Hook::Output, chain_policy(set.defaults.outgoing));
     let routed = routed_policy(set.defaults.routed);
-    if let Some(policy) = routed {
-        b.chain("forward", Hook::Forward, chain_policy(policy));
+    let has_route_rules = set
+        .rules()
+        .iter()
+        .any(|rule| rule.direction() == Direction::Route);
+    if routed.is_some() || has_route_rules {
+        // Without a routed policy the chain accepts what no route rule names, so
+        // Docker, libvirt and LXD forwarding keeps working as it did.
+        let policy = routed.map_or(ChainPolicy::Accept, chain_policy);
+        b.chain("forward", Hook::Forward, policy);
     }
 
     b.base_input();
     b.base_output();
     if routed.is_some() {
         b.connection_tracking("forward");
+    } else if has_route_rules {
+        // Replies to connections that were allowed stay allowed. Invalid packets
+        // are left to whoever handled them before fwg.
+        let states = Expr::List(vec![string("established"), string("related")]);
+        b.rule("forward", vec![has_flags(ct("state"), states), ACCEPT]);
     }
 
     for (index, rule) in set.rules().iter().enumerate() {
@@ -215,6 +230,7 @@ impl Builder {
         let chain = match rule.direction() {
             Direction::In => "input",
             Direction::Out => "output",
+            Direction::Route => "forward",
         };
         let comment = rule.comment().map(ToString::to_string);
         let with = |mut m: Vec<Stmt>, verdict: Stmt| {
@@ -299,10 +315,13 @@ fn matches(rule: &Rule, protocol: Option<Protocol>) -> Vec<Stmt> {
     let mut m = Vec::new();
     if let Some(iface) = rule.interface() {
         let key = match rule.direction() {
-            Direction::In => "iifname",
+            Direction::In | Direction::Route => "iifname",
             Direction::Out => "oifname",
         };
         m.push(eq(meta(key), string(iface.as_str())));
+    }
+    if let Some(iface) = rule.out_interface() {
+        m.push(eq(meta("oifname"), string(iface.as_str())));
     }
     if let Some(stmt) = address_match(rule.from().addr, "saddr") {
         m.push(stmt);

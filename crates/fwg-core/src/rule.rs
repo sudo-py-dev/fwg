@@ -49,6 +49,8 @@ pub enum Direction {
     In,
     /// Traffic leaving this machine.
     Out,
+    /// Traffic passing through this machine (forwarded between interfaces).
+    Route,
 }
 
 impl Direction {
@@ -58,6 +60,7 @@ impl Direction {
         match self {
             Self::In => "in",
             Self::Out => "out",
+            Self::Route => "route",
         }
     }
 }
@@ -88,6 +91,12 @@ pub enum RuleError {
     /// `limit` counts connections per source, which only makes sense for incoming traffic.
     #[error("limit is only supported for incoming rules")]
     LimitOutgoing,
+    /// `limit` counts connections to this machine; routed traffic is not counted.
+    #[error("limit is not supported for route rules")]
+    LimitRoute,
+    /// Only a route rule has two interfaces.
+    #[error("an outgoing interface is only supported for route rules")]
+    OutInterfaceNotRoute,
 }
 
 /// The fields of a rule before validation.
@@ -103,6 +112,9 @@ pub struct RuleParts {
     pub direction: Direction,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interface: Option<Interface>,
+    /// The interface a route rule's traffic leaves by (`interface` is where it arrives).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_interface: Option<Interface>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<Protocol>,
     #[serde(default, skip_serializing_if = "is_any_address")]
@@ -132,6 +144,7 @@ pub struct Rule {
     action: Action,
     direction: Direction,
     interface: Option<Interface>,
+    out_interface: Option<Interface>,
     protocol: Option<Protocol>,
     from: Endpoint,
     to: Endpoint,
@@ -163,10 +176,17 @@ impl TryFrom<RuleParts> for Rule {
         if action == Action::Limit && p.direction == Direction::Out {
             return Err(RuleError::LimitOutgoing.into());
         }
+        if action == Action::Limit && p.direction == Direction::Route {
+            return Err(RuleError::LimitRoute.into());
+        }
+        if p.out_interface.is_some() && p.direction != Direction::Route {
+            return Err(RuleError::OutInterfaceNotRoute.into());
+        }
         Ok(Self {
             action,
             direction: p.direction,
             interface: p.interface,
+            out_interface: p.out_interface,
             protocol: p.protocol,
             from: Endpoint {
                 addr: p.from,
@@ -188,6 +208,7 @@ impl From<Rule> for RuleParts {
             action: Some(r.action),
             direction: r.direction,
             interface: r.interface,
+            out_interface: r.out_interface,
             protocol: r.protocol,
             from: r.from.addr,
             from_port: r.from.ports,
@@ -212,10 +233,16 @@ impl Rule {
         self.direction
     }
 
-    /// Interface restriction, if any.
+    /// Interface restriction, if any. For a route rule: the interface traffic arrives on.
     #[must_use]
     pub const fn interface(&self) -> Option<&Interface> {
         self.interface.as_ref()
+    }
+
+    /// The interface a route rule's traffic leaves by, if restricted.
+    #[must_use]
+    pub const fn out_interface(&self) -> Option<&Interface> {
+        self.out_interface.as_ref()
     }
 
     /// Protocol restriction; `None` with ports means TCP and UDP.
@@ -299,7 +326,13 @@ impl Rule {
         }
         let criteria_start = args.len();
         if let Some(iface) = &self.interface {
+            if self.direction == Direction::Route {
+                args.push("in".to_owned());
+            }
             args.extend(["on".to_owned(), iface.to_string()]);
+        }
+        if let Some(iface) = &self.out_interface {
+            args.extend(["out".to_owned(), "on".to_owned(), iface.to_string()]);
         }
         if self.is_simple() {
             let ports = self
@@ -338,9 +371,13 @@ fn push_endpoint(args: &mut Vec<String>, keyword: &str, end: &Endpoint) {
     }
 }
 
-/// The full CLI form, e.g. `allow from 10.0.0.0/8 to any port 22 comment "ssh"`.
+/// The full CLI form, e.g. `allow from 10.0.0.0/8 to any port 22 comment "ssh"`,
+/// or `route allow in on eth0 out on eth1 to any port 80` for a route rule.
 impl fmt::Display for Rule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.direction == Direction::Route {
+            f.write_str("route ")?;
+        }
         f.write_str(self.action.as_str())?;
         for arg in self.criteria_args() {
             write!(f, " {arg}")?;
@@ -350,5 +387,41 @@ impl fmt::Display for Rule {
             write!(f, " comment \"{comment}\"")?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parts(text: &str) -> Result<Rule, toml::de::Error> {
+        toml::from_str(text)
+    }
+
+    #[test]
+    fn route_rules_are_stored_with_both_interfaces() {
+        let rule = parts(
+            "action = \"allow\"\ndirection = \"route\"\ninterface = \"eth0\"\nout_interface = \"eth1\"\n",
+        )
+        .unwrap();
+        assert_eq!(rule.direction(), Direction::Route);
+        let text = toml::to_string(&rule).unwrap();
+        assert!(text.contains("direction = \"route\""), "{text}");
+        assert!(text.contains("out_interface = \"eth1\""), "{text}");
+        assert_eq!(parts(&text).unwrap(), rule);
+    }
+
+    #[test]
+    fn plain_rules_do_not_write_an_outgoing_interface() {
+        let rule = parts("action = \"allow\"\ninterface = \"eth0\"\n").unwrap();
+        assert!(!toml::to_string(&rule).unwrap().contains("out_interface"));
+    }
+
+    #[test]
+    fn route_rules_refuse_limit_and_plain_rules_refuse_two_interfaces() {
+        let limit = parts("action = \"limit\"\ndirection = \"route\"\n");
+        assert!(limit.unwrap_err().to_string().contains("route rules"));
+        let two = parts("action = \"allow\"\ninterface = \"eth0\"\nout_interface = \"eth1\"\n");
+        assert!(two.unwrap_err().to_string().contains("route rules"));
     }
 }

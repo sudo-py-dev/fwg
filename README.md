@@ -15,6 +15,7 @@ sudo fwg allow "Nginx Full"           # an application profile: fwg app list, fw
 sudo fwg limit 2222/tcp               # ~6 new connections per source, then throttled
 sudo fwg allow from 10.0.0.0/8 to any port 5432 proto tcp comment 'office db'
 sudo fwg deny out 25
+sudo fwg route allow in on eth0 out on eth1 to any port 80 proto tcp   # forwarded traffic
 sudo fwg default deny incoming
 sudo fwg enable
 sudo fwg status --numbered
@@ -35,6 +36,23 @@ undoes itself. `fwg rollback` undoes it at once.
 sudo fwg --confirm 60 default deny incoming
 sudo fwg confirm                      # from a new SSH login, to show it still works
 ```
+
+### Route rules (forwarded traffic)
+
+`fwg route` takes the same rule words as `allow`, `deny` and `reject`, with the interface
+the traffic arrives on (`in on`) and the one it leaves by (`out on`), like `ufw route`:
+
+```bash
+sudo fwg route allow in on eth0 out on eth1                       # LAN to uplink
+sudo fwg route deny in on eth1 out on eth0 proto tcp to 10.0.0.5 port 22
+sudo fwg route insert 1 reject in on wg0 from 10.8.0.0/24
+sudo fwg delete route deny in on eth1 out on eth0 proto tcp to 10.0.0.5 port 22
+sudo fwg default deny routed                                      # forward only what rules allow
+```
+
+Route rules do not change other forwarding until you set `fwg default deny routed`, so
+Docker, libvirt and LXD keep working. With that default, allow what they need, and test
+before you rely on it. `limit` is not available for route rules.
 
 Run `fwg --help` for all commands.
 
@@ -80,8 +98,9 @@ sudo fwg import fail2ban              # shows the jails it would write
 sudo fwg import fail2ban --apply      # writes /etc/fwg/jails.d/imported-fail2ban.toml
 ```
 
-Only settings are imported: fwg keeps its own filters. Whatever cannot be imported
-(ufw route rules, fail2ban jails fwg has no filter for) is listed with the reason.
+Only settings are imported: fwg keeps its own filters. ufw route rules are imported as
+route rules. Whatever cannot be imported (protocols other than TCP and UDP, fail2ban jails
+fwg has no filter for) is listed with the reason.
 Then turn the old tool off (`ufw disable`, `systemctl disable --now fail2ban`) so only
 one of them filters and bans.
 

@@ -140,9 +140,13 @@ case "${1:-}" in
     sudo /usr/sbin/fwg allow from 2001:db8::/32 to any port 53
     sudo /usr/sbin/fwg allow out on lo 9999/udp
     sudo /usr/sbin/fwg deny in on eth0 proto tcp from 10.0.0.0/8 port 1024:65535 to 10.0.0.1 port 5432 comment 'db guard'
+    sudo /usr/sbin/fwg route allow in on eth0 out on eth1 to any port 80 proto tcp comment 'route web'
+    sudo /usr/sbin/fwg route reject out on eth1 from 10.0.0.0/8
     sudo /usr/sbin/fwg logging on
     sudo /usr/sbin/fwg default reject incoming
     check "all rule kinds load (nft $(sudo nft --version | awk '{print $2}'))" sudo /usr/sbin/fwg reload
+    check "route rule in the forward chain" contains "$(sudo nft list chain inet fwg forward)" 'iifname "eth0" oifname "eth1" tcp dport 80 accept comment "route web"'
+    check "forward chain accepts what no route rule names" contains "$(sudo nft list chain inet fwg forward)" "policy accept"
     check "limit set exists" contains "$(sudo nft list ruleset)" "set limit4_"
     check "comment kept" contains "$(sudo nft list ruleset)" 'comment "db guard"'
     check "app list shows the shipped profiles" contains "$(/usr/sbin/fwg app list)" "Nginx Full"
@@ -365,16 +369,23 @@ case "${1:-}" in
       sudo ufw allow 60000:61000/udp
       sudo ufw allow from 2001:db8::/32
       sudo ufw deny out on eth0 to 198.51.100.7 port 25 proto tcp
+      # The four forms of a route rule's direction: in, in_IF, out_IF and in_IF!out_IF.
       sudo ufw route allow in on eth0 out on eth1 to 10.0.0.0/8 port 443 proto tcp
+      sudo ufw route deny in on eth1
+      sudo ufw route reject out on eth1 to any port 25 proto tcp
+      sudo ufw route allow to any port 8443 proto tcp
       sudo ufw insert 1 deny from 198.51.100.66
       sudo ufw default reject incoming
     } >/dev/null 2>&1
     check "import ufw --apply" sudo /usr/sbin/fwg --config-dir "$cfg" import ufw --apply
-    # ufw's own list, minus the route rule fwg does not import yet.
+    # ufw's own list: every rule is imported, route rules included.
     expected=$(sudo ufw show added | grep -c '^ufw ' || true)
-    expected=$((expected - $(sudo ufw show added | grep -c '^ufw route' || true)))
     got=$(sudo grep -c '^\[\[rules\]\]' "$cfg/rules.toml" || true)
-    check "every ufw rule but the route rule imported ($got of $expected)" test "$got" = "$expected"
+    check "every ufw rule imported ($got of $expected)" test "$got" = "$expected"
+    routes=$(sudo grep -c '^direction = "route"' "$cfg/rules.toml" || true)
+    check "the four route rules are route rules ($routes)" test "$routes" = 4
+    check "a route rule keeps both interfaces" bash -c \
+      "sudo grep -A3 '^direction = \"route\"' $cfg/rules.toml | grep -q 'out_interface = \"eth1\"'"
     check "comment kept" sudo grep -q 'comment = "office db"' "$cfg/rules.toml"
     check "OpenSSH profile kept as a label" sudo grep -q 'app = "OpenSSH"' "$cfg/rules.toml"
     check "default policy imported" sudo grep -q 'incoming = "reject"' "$cfg/rules.toml"
