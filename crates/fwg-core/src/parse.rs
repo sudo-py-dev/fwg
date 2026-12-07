@@ -428,6 +428,66 @@ mod tests {
         }
     }
 
+    /// Random word sequences, from a fixed seed: whatever parses must round-trip, and
+    /// nothing may panic. A cheap stand-in for the fuzz target on machines without nightly.
+    #[test]
+    fn random_words_never_panic_and_round_trip() {
+        const VOCAB: &[&str] = &[
+            "in",
+            "out",
+            "on",
+            "eth0",
+            "eth1",
+            "proto",
+            "tcp",
+            "udp",
+            "any",
+            "from",
+            "to",
+            "port",
+            "comment",
+            "22",
+            "80,443",
+            "1024:2048",
+            "10.0.0.0/8",
+            "10.1.2.3",
+            "::1",
+            "2001:db8::/32",
+            "22/tcp",
+            "53/udp",
+            "a b",
+        ];
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (mut plain, mut routed) = (0, 0);
+        for _ in 0..40_000 {
+            let len = usize::try_from(next() % 9).unwrap();
+            let words: Vec<&str> = (0..len)
+                .map(|_| VOCAB[usize::try_from(next()).unwrap() % VOCAB.len()])
+                .collect();
+            for action in [Action::Allow, Action::Deny, Action::Reject, Action::Limit] {
+                if let Ok(rule) = parse_rule(action, &words) {
+                    plain += 1;
+                    assert_eq!(parse_rule(action, &rule.to_args()), Ok(rule), "{words:?}");
+                }
+                if let Ok(rule) = parse_route_rule(action, &words) {
+                    routed += 1;
+                    assert_eq!(
+                        parse_route_rule(action, &rule.to_args()),
+                        Ok(rule),
+                        "{words:?}"
+                    );
+                }
+            }
+        }
+        assert!(plain > 1000 && routed > 1000, "{plain} {routed}");
+    }
+
     #[test]
     fn display_and_args_round_trip() {
         let inputs = [
