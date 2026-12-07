@@ -141,3 +141,98 @@ fn route_rules_report_mistakes() {
     // Plain rules have no second interface.
     stderr_of_failure(fwg(&dir).args(["allow", "in", "on", "eth0", "out", "on", "eth1"]));
 }
+
+#[test]
+fn nat_rules_end_to_end_without_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = stdout(fwg(&dir).args([
+        "nat",
+        "masquerade",
+        "out",
+        "on",
+        "eth0",
+        "from",
+        "10.0.0.0/24",
+    ]));
+    assert!(
+        out.contains("NAT rule 1 added: masquerade out on eth0 from 10.0.0.0/24"),
+        "{out}"
+    );
+    let out = stdout(fwg(&dir).args([
+        "nat", "forward", "8080/tcp", "to", "10.0.0.5", "port", "80", "comment", "web",
+    ]));
+    assert!(
+        out.contains("NAT rule 2 added: forward 8080/tcp to 10.0.0.5 port 80 comment \"web\""),
+        "{out}"
+    );
+    let out = stdout(fwg(&dir).args([
+        "nat", "forward", "8080/tcp", "to", "10.0.0.5", "port", "80", "comment", "web",
+    ]));
+    assert!(out.contains("Skipped: NAT rule 2 is already"), "{out}");
+
+    let rules = std::fs::read_to_string(dir.path().join("fwg/rules.toml")).unwrap();
+    assert!(rules.contains("[[nat]]"), "{rules}");
+    assert!(rules.contains("kind = \"forward\""), "{rules}");
+
+    // `status` needs the kernel's view, so it is checked in the app tests.
+    let json = stdout(fwg(&dir).arg("show"));
+    assert!(
+        json.contains("\"prerouting\"") && json.contains("\"postrouting\""),
+        "{json}"
+    );
+    assert!(
+        !json.contains("\"forward\""),
+        "NAT alone makes no forward chain:\n{json}"
+    );
+
+    let out = stdout(fwg(&dir).args([
+        "nat", "delete", "forward", "8080/tcp", "to", "10.0.0.5", "port", "80", "comment", "web",
+    ]));
+    assert!(out.contains("NAT rule 2 deleted"), "{out}");
+    let out = stdout(fwg(&dir).args(["nat", "delete", "1"]));
+    assert!(
+        out.contains("NAT rule 1 deleted: masquerade out on eth0"),
+        "{out}"
+    );
+    let json = stdout(fwg(&dir).arg("show"));
+    assert!(!json.contains("rerouting"), "{json}");
+    let rules = std::fs::read_to_string(dir.path().join("fwg/rules.toml")).unwrap();
+    assert!(!rules.contains("nat"), "{rules}");
+}
+
+#[test]
+fn nat_rules_report_mistakes() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = stderr_of_failure(fwg(&dir).args(["nat", "forward", "8080", "to", "10.0.0.5"]));
+    assert!(err.contains("port and protocol"), "{err}");
+    let err = stderr_of_failure(fwg(&dir).args(["nat", "forward", "80/tcp", "to", "127.0.0.1"]));
+    assert!(err.contains("another host"), "{err}");
+    let err = stderr_of_failure(fwg(&dir).args(["nat", "masquerade", "from", "10.0.0.0/8"]));
+    assert!(err.contains("which interface"), "{err}");
+    let err = stderr_of_failure(fwg(&dir).args([
+        "nat",
+        "masquerade",
+        "out",
+        "on",
+        "eth0",
+        "from",
+        "fd00::/8",
+    ]));
+    assert!(err.contains("IPv4 only"), "{err}");
+    let err = stderr_of_failure(fwg(&dir).args(["nat", "delete", "3"]));
+    assert!(err.contains("no NAT rule number 3"), "{err}");
+    let err = stderr_of_failure(fwg(&dir).args(["nat", "delete", "snat", "x"]));
+    assert!(
+        err.contains("masquerade") && err.contains("forward"),
+        "{err}"
+    );
+    let err =
+        stderr_of_failure(fwg(&dir).args(["nat", "delete", "forward", "80/tcp", "to", "10.0.0.9"]));
+    assert!(err.contains("no matching NAT rule"), "{err}");
+    assert!(
+        !dir.path().join("fwg/rules.toml").exists()
+            || !std::fs::read_to_string(dir.path().join("fwg/rules.toml"))
+                .unwrap()
+                .contains("[[nat]]")
+    );
+}

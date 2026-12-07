@@ -12,21 +12,26 @@
 //!   ct state established,related accept · ct state invalid drop · oif lo accept
 //!   icmpv6 accept (neighbour discovery) · DHCP/DHCPv6 client requests accept
 //!   user rules (direction out) · [reject tail]
+//! prerouting   (nat, dstnat) only with port forwards:  [iifname] PORT/PROTO dnat to ADDR:PORT
+//! postrouting  (nat, srcnat) only with masquerade rules:  oifname [ip saddr] masquerade
 //! forward only when defaults.routed is not "disabled" or a route rule exists
 //!   ct state established,related accept · ct state invalid drop · route rules
 //!   · [reject tail]
 //!   With routed "disabled" the chain policy is accept and invalid packets are not
 //!   dropped, so only what a route rule names is affected.
+//!   Each port forward is accepted here after the route rules (so a route deny still
+//!   wins): `ct status dnat`, the target address and port.
 //! ```
 
 use fwg_core::{
-    Action, Address, Direction, Family, Policy, Ports, Protocol, RoutedPolicy, Rule, RuleSet,
+    Action, Address, Direction, Family, NatRule, Policy, Ports, Protocol, RoutedPolicy, Rule,
+    RuleSet,
 };
 
 use crate::schema::{
-    ACCEPT, Batch, Chain, ChainPolicy, Command, DROP, Expr, Family as NfFamily, Hook, Limit, Log,
-    Object, Reject, RejectType, Rule as NfRule, Set, SetFlag, SetKey, SetUpdate, Stmt, Table,
-    Tagged, ct, eq, has_flags, meta, payload, string,
+    ACCEPT, Batch, Chain, ChainPolicy, Command, DROP, Dnat, Expr, Family as NfFamily, Hook, Limit,
+    Log, MASQUERADE, Object, Reject, RejectType, Rule as NfRule, Set, SetFlag, SetKey, SetUpdate,
+    Stmt, Table, Tagged, ct, eq, has_flags, meta, payload, string,
 };
 
 /// Name of the table fwg owns.
@@ -78,6 +83,21 @@ pub fn build(set: &RuleSet) -> Batch {
         b.chain("forward", Hook::Forward, policy);
     }
 
+    if set
+        .nat()
+        .iter()
+        .any(|r| matches!(r, NatRule::Forward { .. }))
+    {
+        b.nat_chain("prerouting", Hook::Prerouting, -100);
+    }
+    if set
+        .nat()
+        .iter()
+        .any(|r| matches!(r, NatRule::Masquerade { .. }))
+    {
+        b.nat_chain("postrouting", Hook::Postrouting, 100);
+    }
+
     b.base_input();
     b.base_output();
     if routed.is_some() {
@@ -91,6 +111,10 @@ pub fn build(set: &RuleSet) -> Batch {
 
     for (index, rule) in set.rules().iter().enumerate() {
         b.user_rule(index, rule);
+    }
+
+    for rule in set.nat() {
+        b.nat_rule(rule, routed.is_some() || has_route_rules);
     }
 
     if set.logging && set.defaults.incoming != Policy::Allow {
@@ -171,6 +195,71 @@ impl Builder {
             prio: 0,
             policy,
         }));
+    }
+
+    fn nat_chain(&mut self, name: &'static str, hook: Hook, prio: i32) {
+        self.add(Object::Chain(Chain {
+            family: NfFamily::Inet,
+            table: TABLE,
+            name,
+            kind: "nat",
+            hook,
+            prio,
+            policy: ChainPolicy::Accept,
+        }));
+    }
+
+    /// One NAT rule; `filtered` says the forward chain exists, so a forward needs
+    /// its accept there.
+    fn nat_rule(&mut self, rule: &NatRule, filtered: bool) {
+        let comment = rule.comment().map(ToString::to_string);
+        match rule {
+            NatRule::Masquerade {
+                out_interface,
+                source,
+                ..
+            } => {
+                let mut m = vec![eq(meta("oifname"), string(out_interface.as_str()))];
+                match address_match(*source, "saddr") {
+                    Some(stmt) => m.push(stmt),
+                    // Masquerading is IPv4 only.
+                    None => m.push(eq(meta("nfproto"), string("ipv4"))),
+                }
+                m.push(MASQUERADE);
+                self.rule_with_comment("postrouting", m, comment);
+            }
+            NatRule::Forward {
+                in_interface,
+                protocol,
+                port,
+                to,
+                to_port,
+                ..
+            } => {
+                let mut m = Vec::new();
+                if let Some(interface) = in_interface {
+                    m.push(eq(meta("iifname"), string(interface.as_str())));
+                }
+                m.push(eq(payload(protocol.as_str(), "dport"), Expr::Number(*port)));
+                m.push(Stmt::Dnat(Dnat {
+                    family: if to.is_ipv4() { "ip" } else { "ip6" },
+                    addr: to.to_string(),
+                    port: *to_port,
+                }));
+                self.rule_with_comment("prerouting", m, comment.clone());
+                if filtered {
+                    let target = Address::Net((*to).into());
+                    let mut m = vec![has_flags(ct("status"), string("dnat"))];
+                    m.extend(address_match(target, "daddr"));
+                    m.push(eq(
+                        payload(protocol.as_str(), "dport"),
+                        Expr::Number(*to_port),
+                    ));
+                    m.push(ACCEPT);
+                    self.rule_with_comment("forward", m, comment);
+                }
+            }
+        }
     }
 
     fn rule(&mut self, chain: &'static str, expr: Vec<Stmt>) {

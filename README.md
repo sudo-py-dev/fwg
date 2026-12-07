@@ -54,6 +54,19 @@ Route rules do not change other forwarding until you set `fwg default deny route
 Docker, libvirt and LXD keep working. With that default, allow what they need, and test
 before you rely on it. `limit` is not available for route rules.
 
+### NAT
+
+```bash
+sudo fwg nat masquerade out on eth0 from 10.0.0.0/24      # share this machine's connection
+sudo fwg nat forward 8080/tcp to 10.0.0.5 port 80          # port forward
+sudo fwg nat forward in on eth0 53/udp to fd00::5          # only from eth0, IPv6 target
+sudo fwg nat delete 1                                      # numbers are shown by `fwg status`
+```
+
+Masquerade is IPv4 only. fwg does not turn on kernel forwarding for you: it tells you when
+`net.ipv4.ip_forward` is 0. With `fwg default deny routed`, a port forward is accepted
+without a second rule, and a `route deny` for its target still wins.
+
 Run `fwg --help` for all commands.
 
 ## Banning (`fwgd`)
