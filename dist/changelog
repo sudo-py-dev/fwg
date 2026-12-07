@@ -8,7 +8,7 @@ fwg (0.1.0~alpha.1) unstable; urgency=low
   * fwg import ufw and fwg import fail2ban read existing configuration files.
   * fwgd: log watching and bans in the kernel (journal and files), jails and
     filters for sshd, dovecot, postfix-sasl and nginx-http-auth, ban history,
-    control socket for fwg ban, unban, banned and jail.
+    reload on SIGHUP, control socket for fwg ban, unban, banned and jail.
   * Debian packages for fwg and fwgd.
 
  -- fwg contributors <sudo-py-dev@users.noreply.github.com>  Mon, 07 Dec 2026 00:00:00 +0200
