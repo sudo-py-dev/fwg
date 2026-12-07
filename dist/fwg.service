@@ -24,6 +24,14 @@ ProtectHome=yes
 PrivateTmp=yes
 RestrictAddressFamilies=AF_NETLINK AF_UNIX
 LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 
