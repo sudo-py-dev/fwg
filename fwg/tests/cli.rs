@@ -137,7 +137,7 @@ fn route_rules_report_mistakes() {
     let err = stderr_of_failure(fwg(&dir).args(["route", "allow", "in", "eth0"]));
     assert!(err.contains("`in` needs a value"), "{err}");
     let err = stderr_of_failure(fwg(&dir).args(["route", "allow"]));
-    assert!(!err.is_empty());
+    assert!(err.contains("required"), "{err}");
     // Plain rules have no second interface.
     stderr_of_failure(fwg(&dir).args(["allow", "in", "on", "eth0", "out", "on", "eth1"]));
 }

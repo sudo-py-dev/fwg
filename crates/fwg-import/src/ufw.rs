@@ -18,7 +18,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use fwg_core::{Action, AppName, Policy, Rule, parse_rule};
+use fwg_core::{Action, AppName, Policy, Rule, parse_route_rule, parse_rule};
 
 /// What was found in a ufw setup.
 #[derive(Debug, Default)]
@@ -166,9 +166,10 @@ fn tuple_rule(tuple: &str) -> Result<Rule, String> {
         _ => return Err("unexpected tuple layout".into()),
     };
     let [action, proto, dport, dst, sport, src] = [0, 1, 2, 3, 4, 5].map(|i| fields[i]);
-    if action.starts_with("route:") {
-        return Err("route (forwarding) rules are not supported yet".into());
-    }
+    let (route, action) = match action.strip_prefix("route:") {
+        Some(action) => (true, action),
+        None => (false, action),
+    };
     // `allow_log` and `allow_log-all` ask for per-rule logging, which fwg lacks.
     let action = match action.split_once('_') {
         Some((action, _log)) => action,
@@ -187,14 +188,18 @@ fn tuple_rule(tuple: &str) -> Result<Rule, String> {
         ));
     }
     let mut words: Vec<String> = Vec::new();
-    let (direction, iface) = dir.split_once('_').unwrap_or((dir, ""));
-    match direction {
-        "in" => {}
-        "out" => words.push("out".into()),
-        other => return Err(format!("unknown direction `{other}`")),
-    }
-    if !iface.is_empty() {
-        words.extend(["on".into(), iface.into()]);
+    if route {
+        words.extend(route_interfaces(dir)?);
+    } else {
+        let (direction, iface) = dir.split_once('_').unwrap_or((dir, ""));
+        match direction {
+            "in" => {}
+            "out" => words.push("out".into()),
+            other => return Err(format!("unknown direction `{other}`")),
+        }
+        if !iface.is_empty() {
+            words.extend(["on".into(), iface.into()]);
+        }
     }
     if proto != "any" {
         words.extend(["proto".into(), proto.into()]);
@@ -210,12 +215,35 @@ fn tuple_rule(tuple: &str) -> Result<Rule, String> {
     if let Some(comment) = comment {
         words.extend(["comment".into(), comment]);
     }
-    let rule = parse_rule(action, &words).map_err(|e| e.to_string())?;
+    let rule = if route {
+        parse_route_rule(action, &words)
+    } else {
+        parse_rule(action, &words)
+    }
+    .map_err(|e| e.to_string())?;
     // The ports are already in the tuple; the profile name is kept as a label.
     Ok(match app.and_then(|name| name.parse::<AppName>().ok()) {
         Some(name) => rule.with_app(name),
         None => rule,
     })
+}
+
+/// The interface words of a route tuple's direction: `in`, `in_IF`, `out_IF` or `in_IF!out_IF`.
+fn route_interfaces(dir: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut seen_in = false;
+    for part in dir.split('!') {
+        let (direction, iface) = part.split_once('_').unwrap_or((part, ""));
+        match direction {
+            "in" if !seen_in && words.is_empty() => seen_in = true,
+            "out" if !words.iter().any(|w| w == "out") => {}
+            _ => return Err(format!("unknown direction `{dir}`")),
+        }
+        if !iface.is_empty() {
+            words.extend([direction.to_owned(), "on".into(), iface.into()]);
+        }
+    }
+    Ok(words)
 }
 
 /// ufw's "anywhere" for either IP version is fwg's `any`.
@@ -252,7 +280,8 @@ fn read_defaults(text: &str, setup: &mut UfwSetup) {
             "DEFAULT_FORWARD_POLICY" if value != "ACCEPT" => setup.notes.push(format!(
                 "ufw's routed policy is {value}; fwg leaves routed traffic unfiltered by \
                  default, because a drop in its forward chain would also stop Docker and \
-                 libvirt traffic. Run `fwg default deny routed` if you need it."
+                 libvirt traffic. The route rules are imported either way; run `fwg default deny routed` \
+                 if you want them to be the only traffic forwarded."
             )),
             _ => {}
         }
@@ -300,6 +329,9 @@ mod tests {
 ### tuple ### deny tcp 25 198.51.100.7 any 0.0.0.0/0 out_eth0
 ### tuple ### allow udp 53 10.0.0.1 1024:65535 203.0.113.5 in
 ### tuple ### route:allow tcp 443 10.0.0.0/8 any 0.0.0.0/0 in_eth0!out_eth1
+### tuple ### route:deny any any 0.0.0.0/0 any 0.0.0.0/0 in_eth1
+### tuple ### route:reject tcp 25 0.0.0.0/0 any 0.0.0.0/0 out_eth1 comment=6e6f206d61696c
+### tuple ### route:allow tcp 8443 0.0.0.0/0 any 0.0.0.0/0 in
 ";
     const V6: &str = "\
 ### tuple ### allow tcp 22 ::/0 any ::/0 in
@@ -311,6 +343,8 @@ mod tests {
 ### tuple ### allow tcp 22 ::/0 any ::/0 OpenSSH - in
 ### tuple ### allow udp 60000:61000 ::/0 any ::/0 in
 ### tuple ### allow any any ::/0 any 2001:db8::/32 in
+### tuple ### route:deny any any ::/0 any ::/0 in_eth1
+### tuple ### route:allow tcp 8443 ::/0 any ::/0 in
 ";
 
     /// `ufw show added` for the same rules, in fwg syntax. One difference: ufw lists
@@ -332,6 +366,10 @@ mod tests {
         "allow from 2001:db8::/32",
         "deny out on eth0 proto tcp to 198.51.100.7 port 25",
         "allow proto udp from 203.0.113.5 port 1024:65535 to 10.0.0.1 port 53",
+        "route allow in on eth0 out on eth1 proto tcp to 10.0.0.0/8 port 443",
+        "route deny in on eth1",
+        "route reject out on eth1 25/tcp comment \"no mail\"",
+        "route allow 8443/tcp",
     ];
 
     #[test]
@@ -344,8 +382,50 @@ mod tests {
             rules[5].comment().map(ToString::to_string).as_deref(),
             Some("office db")
         );
-        assert_eq!(skipped.len(), 1, "{skipped:?}");
-        assert!(skipped[0].why.contains("route"), "{skipped:?}");
+        assert!(skipped.is_empty(), "{skipped:?}");
+    }
+
+    #[test]
+    fn route_tuples_in_all_four_forms() {
+        let v4 = "### tuple ### route:allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in\n\
+                  ### tuple ### route:allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in_eth0\n\
+                  ### tuple ### route:allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 out_eth1\n\
+                  ### tuple ### route:allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in_eth0!out_eth1\n";
+        let (rules, skipped) = parse_tuples(v4, "");
+        assert!(skipped.is_empty(), "{skipped:?}");
+        let shown: Vec<String> = rules.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            shown,
+            [
+                "route allow 80/tcp",
+                "route allow in on eth0 80/tcp",
+                "route allow out on eth1 80/tcp",
+                "route allow in on eth0 out on eth1 80/tcp",
+            ]
+        );
+        // A route rule and a plain rule with the same words stay two rules.
+        let both = "### tuple ### allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in\n\
+                    ### tuple ### route:allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 in\n";
+        assert_eq!(parse_tuples(both, "").0.len(), 2);
+    }
+
+    #[test]
+    fn route_tuples_that_cannot_be_imported_say_why() {
+        let v4 = "### tuple ### route:limit tcp 80 0.0.0.0/0 any 0.0.0.0/0 in_eth0\n\
+                  ### tuple ### route:allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 sideways_eth0\n\
+                  ### tuple ### route:allow tcp 80 0.0.0.0/0 any 0.0.0.0/0 out_eth1!in_eth0\n\
+                  ### tuple ### route:allow esp any 0.0.0.0/0 any 0.0.0.0/0 in_eth0!out_eth1\n\
+                  ### tuple ### route:allow_log tcp 80 0.0.0.0/0 any 0.0.0.0/0 in_eth0\n";
+        let (rules, skipped) = parse_tuples(v4, "");
+        assert_eq!(rules.len(), 1, "only the logged rule imports: {skipped:?}");
+        let why: Vec<&str> = skipped.iter().map(|s| s.why.as_str()).collect();
+        assert!(
+            why[0].contains("limit is not supported for route rules"),
+            "{why:?}"
+        );
+        assert!(why[1].contains("unknown direction"), "{why:?}");
+        assert!(why[2].contains("unknown direction"), "{why:?}");
+        assert!(why[3].contains("protocol `esp`"), "{why:?}");
     }
 
     #[test]
@@ -406,7 +486,11 @@ mod tests {
         assert_eq!(setup.logging, Some(true));
         assert!(setup.enabled);
         assert!(setup.notes[0].contains("routed"), "{:?}", setup.notes);
-        assert_eq!(setup.rules.len(), 13);
+        assert_eq!(
+            setup.rules.len(),
+            17,
+            "IPv4 rules only, route rules included"
+        );
 
         let empty = tempfile::tempdir().unwrap();
         assert!(matches!(

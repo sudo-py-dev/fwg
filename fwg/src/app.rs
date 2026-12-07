@@ -783,7 +783,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("`in` needs a value"), "{err}");
-        assert!(h.rules().rules().is_empty());
+        assert_eq!(h.rules().rules().len(), 0);
     }
 
     #[test]
@@ -807,6 +807,12 @@ mod tests {
         assert!(line.contains("ALLOW FWD"), "{out}");
         assert!(line.contains("Anywhere on eth0"), "{out}");
         assert!(line.contains("# web"), "{out}");
+        assert!(out.contains("fwg default deny routed"), "{out}");
+        h.run(|a, o| a.default_policy(PolicyArg::Deny, TrafficArg::Routed, o))
+            .unwrap();
+        let out = h.run(|a, o| a.status(true, false, o)).unwrap();
+        assert!(!out.contains("fwg default deny routed"), "{out}");
+        assert!(out.contains("deny (routed)"), "{out}");
     }
 
     #[test]
