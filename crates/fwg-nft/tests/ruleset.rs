@@ -10,7 +10,10 @@
 use std::path::Path;
 use std::process::Command;
 
-use fwg_core::{Action, Policy, RoutedPolicy, RuleSet, parse_route_rule, parse_rule};
+use fwg_core::{
+    Action, Policy, RoutedPolicy, RuleSet, parse_forward, parse_masquerade, parse_route_rule,
+    parse_rule,
+};
 
 fn ruleset(rules: &[(Action, &str)]) -> RuleSet {
     let mut set = RuleSet::default();
@@ -103,6 +106,29 @@ fn strict_policies() -> RuleSet {
     set
 }
 
+fn nat_rules() -> RuleSet {
+    let mut set = ruleset(&[(Action::Allow, "22/tcp")]);
+    for words in [
+        "out|on|eth0",
+        "out|on|wan0|from|10.8.0.0/24|comment|vpn clients",
+    ] {
+        set.add_nat(parse_masquerade(&words.split('|').collect::<Vec<_>>()).unwrap());
+    }
+    for words in [
+        "8080/tcp|to|10.0.0.5|port|80",
+        "in|on|eth0|53/udp|to|fd00::5|comment|dns",
+    ] {
+        set.add_nat(parse_forward(&words.split('|').collect::<Vec<_>>()).unwrap());
+    }
+    set
+}
+
+fn nat_rules_default_deny() -> RuleSet {
+    let mut set = nat_rules();
+    set.defaults.routed = RoutedPolicy::Deny;
+    set
+}
+
 fn scenarios() -> Vec<(&'static str, RuleSet)> {
     vec![
         ("default", RuleSet::default()),
@@ -112,6 +138,8 @@ fn scenarios() -> Vec<(&'static str, RuleSet)> {
         ("route_rules", route_rules()),
         ("route_rules_default_deny", route_rules_default_deny()),
         ("route_rules_default_reject", route_rules_default_reject()),
+        ("nat_rules", nat_rules()),
+        ("nat_rules_default_deny", nat_rules_default_deny()),
     ]
 }
 
@@ -341,4 +369,46 @@ fn a_route_rule_alone_does_not_make_a_default_routed_policy() {
     assert_eq!(set.defaults.routed, RoutedPolicy::Disabled);
     let text = format!("{:?}", fwg_nft::build(&set));
     assert!(text.contains("forward"));
+}
+
+#[test]
+fn nft_loads_nat_rules() {
+    let Some(text) = load(&nat_rules()) else {
+        return;
+    };
+    assert_lines(
+        &text,
+        &[
+            "type nat hook prerouting priority dstnat; policy accept;",
+            "type nat hook postrouting priority srcnat; policy accept;",
+            "tcp dport 8080 dnat ip to 10.0.0.5:80",
+            "iifname \"eth0\" udp dport 53 dnat ip6 to [fd00::5]:53 comment \"dns\"",
+            "oifname \"eth0\" meta nfproto ipv4 masquerade",
+            "oifname \"wan0\" ip saddr 10.8.0.0/24 masquerade comment \"vpn clients\"",
+        ],
+    );
+    // The routed default is disabled, but the forward chain exists only if something
+    // asks for it: NAT alone must not create one, so Docker keeps its forwarding.
+    assert!(!text.contains("hook forward"), "{text}");
+}
+
+#[test]
+fn nft_loads_nat_rules_with_a_routed_default() {
+    let Some(text) = load(&nat_rules_default_deny()) else {
+        return;
+    };
+    assert_lines(
+        &text,
+        &[
+            "type filter hook forward priority filter; policy drop;",
+            "ct status dnat ip daddr 10.0.0.5 tcp dport 80 accept",
+            "ct status dnat ip6 daddr fd00::5 udp dport 53 accept comment \"dns\"",
+        ],
+    );
+}
+
+#[test]
+fn nat_free_rulesets_have_no_nat_chains() {
+    let json = fwg_nft::build(&route_rules()).to_json().unwrap();
+    assert!(!json.contains("prerouting") && !json.contains("postrouting"));
 }

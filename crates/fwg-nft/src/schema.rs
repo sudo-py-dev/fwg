@@ -73,6 +73,8 @@ pub(crate) enum Hook {
     Input,
     Output,
     Forward,
+    Prerouting,
+    Postrouting,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -179,6 +181,8 @@ pub(crate) enum Stmt {
     Limit(Limit),
     Log(Log),
     Set(SetUpdate),
+    Masquerade(()),
+    Dnat(Dnat),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -264,6 +268,14 @@ pub(crate) struct Log {
 }
 
 /// `update @set { key stmt }`: adds or refreshes the key, then runs `stmt` per key.
+/// `dnat ip to ADDR:PORT` (or `ip6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct Dnat {
+    pub family: &'static str,
+    pub addr: String,
+    pub port: u16,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct SetUpdate {
     pub op: &'static str,
@@ -308,6 +320,7 @@ pub(crate) fn has_flags(left: Expr, right: Expr) -> Stmt {
 
 pub(crate) const ACCEPT: Stmt = Stmt::Accept(());
 pub(crate) const DROP: Stmt = Stmt::Drop(());
+pub(crate) const MASQUERADE: Stmt = Stmt::Masquerade(());
 
 #[cfg(test)]
 mod tests {
