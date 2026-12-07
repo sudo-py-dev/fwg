@@ -95,6 +95,31 @@ check "unbanned address left the list" 0 "$(fwg banned | grep -c 203.0.113.9 || 
 check "loopback ban refused" 1 "$(fwg ban 127.0.0.1 | grep -c 'fwg: fwgd: refusing')"
 check "bad ban time refused" 1 "$(fwg ban 203.0.113.9 --time 400d | grep -c 'fwg: fwgd: ')"
 
+echo "reload (SIGHUP)"
+failed_login 198.51.100.20; failed_login 198.51.100.20
+sleep 1.2
+check "2 failures: not banned under max_retry = 3" 0 "$(banned 198.51.100.20)"
+sed -i 's/^max_retry = 3/max_retry = 2/' "$WORK/etc/jails.d/sshd.toml"
+kill -HUP "$pid"
+for _ in $(seq 50); do grep -q 'reloaded: sshd' "$WORK/fwgd.log" && break; sleep 0.1; done
+check "fwgd logged the reload" 1 "$(grep -c 'reloaded: sshd' "$WORK/fwgd.log")"
+check "the control socket still answers" 1 "$(ask '{"cmd":"status"}' | grep -c '"max_retry":2')"
+check "bans survive a reload" 1 "$(banned 198.51.100.7)"
+failed_login 198.51.100.21; failed_login 198.51.100.21
+check "new max_retry applies without a restart" 1 "$(wait_banned 198.51.100.21)"
+cp "$WORK/etc/jails.d/sshd.toml" "$WORK/sshd.good"
+echo 'this is not toml' > "$WORK/etc/jails.d/sshd.toml"
+kill -HUP "$pid"
+for _ in $(seq 50); do grep -q 'reload failed' "$WORK/fwgd.log" && break; sleep 0.1; done
+check "a broken config is refused" 1 "$(grep -c 'reload failed, keeping the running jails' "$WORK/fwgd.log")"
+check "the old jails keep running" 1 "$(ask '{"cmd":"status"}' | grep -c '"name":"sshd"')"
+failed_login 198.51.100.22; failed_login 198.51.100.22
+check "the old jails still ban" 1 "$(wait_banned 198.51.100.22)"
+cp "$WORK/sshd.good" "$WORK/etc/jails.d/sshd.toml"
+sed -i 's/^max_retry = 2/max_retry = 3/' "$WORK/etc/jails.d/sshd.toml"
+kill -HUP "$pid"
+sleep 0.5
+
 echo "fwg --confirm (fwgd undoes unconfirmed changes)"
 check "enable --confirm" 1 "$(fwg --confirm 5 enable --force | grep -c 'Run `fwg confirm` within 5 s')"
 check "change is live" 1 "$(fwg_loaded)"
