@@ -92,6 +92,7 @@ sudo fwg unban 192.0.2.7
 sudo fwg jail list
 sudo fwg jail status sshd
 sudo fwgd --check                     # validate jails and filters without starting
+sudo systemctl reload fwgd            # re-read jails and filters without a restart
 sudo journalctl _COMM=sshd _COMM=sshd-session -o cat | fwgd --test-filter sshd   # what a filter counts
 ```
 

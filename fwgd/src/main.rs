@@ -31,7 +31,7 @@ use tracing::{error, info, warn};
 
 use crate::config::{Paths, load_watchers};
 use crate::engine::Engine;
-use crate::sources::{SourceSpec, Sources, now};
+use crate::sources::{JailEvent, SourceSpec, Sources, now};
 
 /// Journal positions are saved this often (and at shutdown).
 const SAVE_CURSORS_EVERY: Duration = Duration::from_secs(5);
@@ -168,28 +168,18 @@ async fn daemon(paths: Paths, watchers: Vec<fwg_watch::Watcher>) -> Result<()> {
     let restored = engine.start(now()).await?;
     info!(restored, "ban table ready");
 
-    let mut specs = Vec::new();
-    for (index, watcher) in engine.watchers().enumerate() {
-        let cursor = engine.saved_cursor(index).await?;
-        specs.push(SourceSpec {
-            index,
-            name: watcher.jail().name().to_owned(),
-            log: watcher.jail().log().clone(),
-            programs: watcher.filter().programs().to_vec(),
-            plain: watcher.filter().format() == fwg_watch::LineFormat::Plain,
-            cursor,
-        });
-    }
-    let jail_count = specs.len();
+    let jail_count = engine.watchers().count();
+    let specs = source_specs(&engine).await?;
     let engine = Arc::new(Mutex::new(engine));
     let listener = socket::bind(&paths.socket).await?;
     let (events_tx, mut events) = mpsc::channel(EVENT_QUEUE);
-    let sources = Sources::start(specs, &events_tx)?;
+    let mut sources = Sources::start(specs, &events_tx)?;
     drop(events_tx);
     info!(jails = jail_count, socket = %paths.socket.display(), "fwgd running");
 
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut hangup = signal(SignalKind::hangup())?;
     let mut save_cursors = tokio::time::interval(SAVE_CURSORS_EVERY);
     let mut prune = tokio::time::interval(PRUNE_EVERY);
     let mut rollback = tokio::time::interval(ROLLBACK_CHECK_EVERY);
@@ -219,6 +209,12 @@ async fn daemon(paths: Paths, watchers: Vec<fwg_watch::Watcher>) -> Result<()> {
             _ = rollback.tick() => {
                 check_rollback(&config, &nft, &mut rollback_error).await;
             }
+            _ = hangup.recv() => {
+                match reload(&paths, &engine, sources, events).await {
+                    Ok((new_sources, new_events)) => (sources, events) = (new_sources, new_events),
+                    Err(e) => return Err(e.context("cannot restart the log sources after a reload")),
+                }
+            }
             _ = terminate.recv() => break,
             _ = interrupt.recv() => break,
         }
@@ -235,6 +231,73 @@ async fn daemon(paths: Paths, watchers: Vec<fwg_watch::Watcher>) -> Result<()> {
         warn!("cannot remove {}: {e}", paths.socket.display());
     }
     Ok(())
+}
+
+/// What each source thread needs, for the jails the engine has now.
+async fn source_specs(engine: &Engine<Nft, TursoStore>) -> Result<Vec<SourceSpec>> {
+    let mut specs = Vec::new();
+    for (index, watcher) in engine.watchers().enumerate() {
+        let cursor = engine.saved_cursor(index).await?;
+        specs.push(SourceSpec {
+            index,
+            name: watcher.jail().name().to_owned(),
+            log: watcher.jail().log().clone(),
+            programs: watcher.filter().programs().to_vec(),
+            plain: watcher.filter().format() == fwg_watch::LineFormat::Plain,
+            cursor,
+        });
+    }
+    Ok(specs)
+}
+
+/// Re-reads the jails and filters (SIGHUP, `systemctl reload fwgd`).
+///
+/// The new files are loaded and checked first: if they are invalid, the daemon
+/// keeps its running jails and logs why. Otherwise the log sources are stopped (the
+/// events they already queued are still handled), the jails are swapped and the
+/// sources are started again, resuming from their saved positions. Bans are not
+/// touched, and the control socket stays up.
+async fn reload(
+    paths: &Paths,
+    engine: &Arc<Mutex<Engine<Nft, TursoStore>>>,
+    sources: Sources,
+    mut events: mpsc::Receiver<JailEvent>,
+) -> Result<(Sources, mpsc::Receiver<JailEvent>)> {
+    let loaded = {
+        let paths = paths.clone();
+        tokio::task::spawn_blocking(move || load_watchers(&paths)).await?
+    };
+    let watchers = match loaded {
+        Ok(watchers) => watchers,
+        Err(e) => {
+            warn!("reload failed, keeping the running jails: {e:#}");
+            return Ok((sources, events));
+        }
+    };
+    // Stop the sources. Their threads end once the queue has room, so keep
+    // handling what they send until every sender is gone.
+    let stopping = tokio::task::spawn_blocking(move || sources.shutdown());
+    while let Some((index, event)) = events.recv().await {
+        if let Err(e) = engine.lock().await.handle(index, event, now()).await {
+            warn!("ban failed: {e:#}");
+        }
+    }
+    stopping.await?;
+    let mut guard = engine.lock().await;
+    if let Err(e) = guard.save_cursors().await {
+        warn!("cannot save journal positions: {e:#}");
+    }
+    let names: Vec<String> = watchers
+        .iter()
+        .map(|w| w.jail().name().to_owned())
+        .collect();
+    guard.replace_watchers(watchers);
+    let specs = source_specs(&guard).await?;
+    drop(guard);
+    let (events_tx, events) = mpsc::channel(EVENT_QUEUE);
+    let sources = Sources::start(specs, &events_tx)?;
+    info!(jails = names.len(), "reloaded: {}", names.join(", "));
+    Ok((sources, events))
 }
 
 /// Undoes a `--confirm` change whose deadline has passed.

@@ -408,6 +408,15 @@ Decisions:
   read as a rule word, so the CLI refuses it there with a hint.
   ✅ Verified in the VMs: `fwg --confirm 20 delete allow 22/tcp` over SSH blocked new
   logins from the host, and fwgd let them back in after the deadline.
+- **Reload without restart:** `SIGHUP` (the unit's `ExecReload`, so `systemctl reload
+  fwgd`) re-reads jails and filters. The new files are loaded and checked first; if they
+  are invalid the daemon logs `reload failed, keeping the running jails` and carries on
+  unchanged. Otherwise the log sources stop (events they already queued are still
+  handled), the journal positions are saved, the jails are swapped and the sources start
+  again from their saved positions. Bans in the kernel and the database, and the control
+  socket, are not touched. Failure counts are not carried over, because a changed jail
+  may count differently; a jail of the same name keeps its "bans since start" number.
+  Not covered: changing `--config-dir` or other command-line options (restart for those).
 - **Config:** jails in `/etc/fwg/jails.d/*.toml` (human-owned, never rewritten); shipped
   filters in `/usr/share/fwg/filters/`, local overrides in `/etc/fwg/filters/`.
   `fwgd --check` validates everything without starting.
