@@ -1,0 +1,144 @@
+.TH FWGD 8 "December 2026" "fwg 0.1.0~alpha.1" "System Administration"
+.SH NAME
+fwgd \- ban addresses that fail too often, using nftables
+.SH SYNOPSIS
+.B fwgd
+[\fIOPTIONS\fR]
+.br
+.B fwgd \-\-check
+.br
+.B fwgd \-\-test\-filter
+\fIFILTER\fR [\fILOG\fR]
+.SH DESCRIPTION
+.B fwgd
+is the daemon of
+.BR fwg (8).
+It reads logs (the systemd journal by default), counts failures for each source
+address with
+.IR filters ,
+and bans repeat offenders in the kernel as set by
+.IR jails .
+Bans live in the nftables table
+.BR "inet fwg_ban" .
+They expire in the kernel by themselves, and fwgd restores the running ones after a
+reboot.
+.PP
+fwgd also answers the
+.B fwg ban
+and
+.B fwg banned
+commands on a control socket, and carries out
+.B fwg \-\-confirm
+rollbacks.
+It does not run any program or script as a result of a log line.
+It runs as root, normally from
+.IR fwgd.service .
+.SH OPTIONS
+.TP
+.BI \-\-config\-dir " DIR"
+Configuration directory (default
+.IR /etc/fwg ).
+.TP
+.BI \-\-filter\-dir " DIR"
+Filter directory. Repeat to search several; the first match wins.
+Defaults are
+.I /etc/fwg/filters
+then
+.IR /usr/share/fwg/filters .
+.TP
+.BI \-\-state\-dir " DIR"
+State directory with the database (default
+.IR /var/lib/fwg ).
+fwgd sets its mode to 0700.
+.TP
+.BI \-\-socket " PATH"
+Control socket (default
+.IR /run/fwg/fwgd.sock ).
+.TP
+.B \-\-check
+Check the jails and filters and exit.
+.TP
+.BI \-\-test\-filter " FILTER " [ LOG ]
+Run a filter (a name, or the path of a filter file) over
+.I LOG
+(a file, or standard input) and report what it would count. Nothing is banned.
+.TP
+.BR \-v ", " \-\-verbose
+Log debug messages too.
+.SH JAILS
+Each file
+.I /etc/fwg/jails.d/*.toml
+holds jails, one TOML table per jail:
+.TP
+.B log
+.B journal
+or the path of a log file.
+.TP
+.B filter
+Name of the filter (default: the jail's name).
+.TP
+.BR max_retry ", " find_time ", " ban_time
+The jail bans an address after
+.B max_retry
+failures within
+.BR find_time ,
+for
+.BR ban_time .
+Defaults are 5, 10m and 1h.
+.TP
+.BR ban_time_increment ", " ban_time_max
+Make repeat bans longer, up to
+.BR ban_time_max .
+.TP
+.B ignore
+Addresses and networks that are never banned. Loopback never is.
+.TP
+.B enabled
+Set to
+.B false
+to turn a jail off.
+.PP
+An example is installed as
+.IR /etc/fwg/jails.d/sshd.toml .
+.SH FILTERS
+A filter is a TOML file with
+.BR description ,
+.BR programs
+and
+.BR failures .
+Each failure pattern must be anchored with
+.B ^
+and
+.BR $ ,
+and contain exactly one
+.BR <HOST> .
+Shipped filters are in
+.IR /usr/share/fwg/filters ;
+a file of the same name in
+.I /etc/fwg/filters
+overrides one.
+.SH FILES
+.TP
+.I /etc/fwg/jails.d/
+Jails.
+.TP
+.I /etc/fwg/filters/, /usr/share/fwg/filters/
+Filters.
+.TP
+.I /var/lib/fwg/fwg.db
+Ban history.
+.TP
+.I /run/fwg/fwgd.sock
+Control socket. Mode 0600, and fwgd checks that the peer is root.
+.SH EXIT STATUS
+0 on success (for
+.BR \-\-check ,
+the configuration is valid), 1 on an error.
+.SH SEE ALSO
+.BR fwg (8),
+.BR nft (8),
+.BR journalctl (1)
+.SH AUTHORS
+fwg contributors. Project page: https://github.com/sudo-py-dev/fwg
+.SH LICENSE
+MIT or Apache-2.0, at your choice.
