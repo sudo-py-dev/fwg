@@ -86,6 +86,27 @@ where
         Ok(restored)
     }
 
+    /// Swaps in the jails of a reloaded configuration. Bans in the kernel and in
+    /// the database are not touched. Failure counts are not carried over (a changed
+    /// jail may count differently); the ban count since start is, for a jail of the
+    /// same name. Call [`Engine::save_cursors`] first so no journal position is lost.
+    pub fn replace_watchers(&mut self, watchers: Vec<Watcher>) {
+        let old: HashMap<String, u64> = self
+            .jails
+            .iter()
+            .map(|j| (j.watcher.jail().name().to_owned(), j.bans_since_start))
+            .collect();
+        self.jails = watchers
+            .into_iter()
+            .map(|watcher| JailState {
+                bans_since_start: old.get(watcher.jail().name()).copied().unwrap_or(0),
+                watcher,
+                cursor: None,
+                cursor_dirty: false,
+            })
+            .collect();
+    }
+
     /// The saved journal position of jail `index`.
     ///
     /// # Errors
@@ -377,6 +398,45 @@ mod tests {
     }
 
     const NOW: Duration = Duration::from_secs(1_800_000_000);
+
+    fn watcher(jail: &str) -> Watcher {
+        let jail = Jail::parse_file(jail).unwrap().remove(0);
+        Watcher::new(jail, Filter::from_toml("demo", FILTER).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn replacing_the_jails_uses_the_new_settings_and_keeps_bans() {
+        let (fake, mut e) = engine("[demo]\nmax_retry = 5\nban_time = \"10m\"\n");
+        for at in 1..=5 {
+            e.handle(0, event("192.0.2.7", at, None), NOW)
+                .await
+                .unwrap();
+        }
+        let banned_before = fake.applied().len();
+
+        e.replace_watchers(vec![watcher("[demo]\nmax_retry = 2\nban_time = \"1h\"\n")]);
+        // Nothing was sent to the kernel by the swap itself.
+        assert_eq!(fake.applied().len(), banned_before);
+        // The count since start survives, the failure counts do not.
+        let Response::Status { jails } = e.request(Request::Status {}, NOW).await else {
+            panic!()
+        };
+        assert_eq!((jails[0].max_retry, jails[0].bans_since_start), (2, 1));
+        assert_eq!(jails[0].tracked, 0);
+
+        // The new limit applies at once, with the new ban time.
+        e.handle(0, event("192.0.2.9", 10, None), NOW)
+            .await
+            .unwrap();
+        e.handle(0, event("192.0.2.9", 11, None), NOW)
+            .await
+            .unwrap();
+        assert_eq!(fake.applied().last(), Some(&ban_batch("192.0.2.9", 3600)));
+
+        // A jail that was removed is gone; a new one starts at zero.
+        e.replace_watchers(Vec::new());
+        assert_eq!(e.watchers().count(), 0);
+    }
 
     #[tokio::test]
     async fn bans_after_max_retry_and_doubles_for_repeat_offenders() {
