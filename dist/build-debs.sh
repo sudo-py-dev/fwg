@@ -10,6 +10,11 @@ debian_prerelease="~"
 version="${FWG_DEB_VERSION:-${upstream/-/$debian_prerelease}}"
 dpkg --validate-version "$version"
 arch=$(dpkg --print-architecture)
+# The packaged changelog must describe the version being built.
+if [[ -z "${FWG_DEB_VERSION:-}" && "$(dpkg-parsechangelog -l dist/changelog -SVersion)" != "$version" ]]; then
+  echo "dist/changelog does not start with version $version" >&2
+  exit 1
+fi
 mkdir -p "$out"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
@@ -31,6 +36,8 @@ for name in fwg fwgd; do
     cat LICENSE-MIT
     printf '\nOn Debian systems, the Apache License, Version 2.0, is available in\n/usr/share/common-licenses/Apache-2.0.\n'
   } > "$doc/copyright"
+
+  gzip -9n -c dist/changelog > "$doc/changelog.gz"
 
   depends=$(cd "$stage" && dpkg-shlibdeps -O "debian/$name/usr/sbin/$name")
   other=fwgd
