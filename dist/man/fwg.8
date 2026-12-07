@@ -1,0 +1,205 @@
+.TH FWG 8 "December 2026" "fwg 0.1.0~alpha.1" "System Administration"
+.SH NAME
+fwg \- ufw-style firewall manager for nftables
+.SH SYNOPSIS
+.B fwg
+[\fIOPTIONS\fR] \fICOMMAND\fR [\fIARGS\fR]
+.SH DESCRIPTION
+.B fwg
+(fwguard) keeps a list of firewall rules in
+.I /etc/fwg/rules.toml
+and loads them into the kernel as the nftables table
+.BR "inet fwg" .
+Commands follow the style of ufw.
+Most commands need root.
+.PP
+Changes are loaded at once.
+Bans made by
+.BR fwgd (8)
+live in a separate table,
+.BR "inet fwg_ban" ,
+which
+.B fwg reload
+and
+.B fwg disable
+do not touch.
+.SH COMMANDS
+.TP
+.B enable
+Turn the firewall on and keep it on at boot.
+.TP
+.B disable
+Turn the firewall off. The rules stay saved.
+.TP
+.B reload
+Load the saved rules again. This runs at boot.
+.TP
+.B status \fR[\fB\-\-verbose\fR|\fB\-\-numbered\fR]
+Show whether the firewall is on, and its rules.
+.TP
+.BR allow ", " deny ", " reject ", " limit " [\fBin\fR|\fBout\fR] \fIRULE\fR"
+Add a rule.
+.B deny
+drops traffic silently,
+.B reject
+refuses it and tells the sender,
+.B limit
+allows it but blocks sources that open more than about 6 connections in 30 seconds.
+.I RULE
+is a port such as
+.IR 22/tcp ,
+an application profile such as
+.IR OpenSSH ,
+or the long form
+.IR "from ADDR to ADDR port PORT proto PROTO comment TEXT" .
+.TP
+.B insert \fIN\fR \fIRULE\fR
+Insert a rule before rule number
+.IR N .
+.TP
+.B delete \fINUMBER\fR | \fIRULE\fR
+Delete a rule by its number from
+.B status \-\-numbered
+or by repeating the rule.
+.TP
+.B default \fIPOLICY\fR [\fBincoming\fR|\fBoutgoing\fR|\fBrouted\fR]
+Set the policy for traffic no rule matches.
+.I POLICY
+is
+.BR allow ,
+.BR deny
+or
+.BR reject ;
+.B disabled
+is valid for routed traffic only.
+The default direction is
+.BR incoming .
+.TP
+.B logging on\fR|\fBoff
+Log blocked incoming packets, rate limited, or stop logging them.
+.TP
+.B route \fR{\fBallow\fR|\fBdeny\fR|\fBreject\fR} \fR[\fBin on\fR \fIIF\fR] [\fBout on\fR \fIIF\fR] ...
+Rules for traffic this machine forwards between interfaces.
+Route rules alone do not filter other forwarding.
+Only
+.B default deny routed
+(or
+.BR reject )
+makes the forward chain drop what no rule allows.
+.B limit
+is not accepted for route rules.
+.TP
+.B nat masquerade out on \fIIF\fR [\fBfrom\fR \fINET\fR]
+Share this machine's connection: source NAT for traffic leaving through
+.IR IF .
+.TP
+.B nat forward \fR[\fBin on\fR \fIIF\fR] \fIPORT\fB/\fIPROTO\fB to \fIADDR\fR [\fBport\fR \fIP\fR]
+Forward a port to another host.
+fwg also adds a forward rule that accepts exactly that target.
+.TP
+.B nat delete \fINUMBER\fR | \fIRULE\fR
+Delete a NAT rule.
+.PP
+fwg does not change the
+.B net.ipv4.ip_forward
+setting. It warns when forwarding is off.
+.TP
+.B reset
+Turn the firewall off and delete all rules. A backup is kept.
+.TP
+.B show
+Print the nftables ruleset fwg would load, without loading it.
+.TP
+.B confirm
+Keep a change made with
+.BR \-\-confirm .
+.TP
+.B rollback
+Undo a change made with
+.B \-\-confirm
+now, without waiting.
+.TP
+.B ban \fIADDR\fR [\fB\-\-time\fR \fIDURATION\fR]
+Ban an address now by asking
+.BR fwgd (8).
+The default time is one hour.
+.TP
+.B unban \fIADDR\fR
+Lift a ban.
+.TP
+.B banned
+List banned addresses and the time left.
+.TP
+.B jail list\fR|\fBstatus \fINAME
+Show the jails fwgd runs.
+.TP
+.B app list\fR|\fBinfo \fINAME
+List and show application profiles.
+.TP
+.B import ufw\fR|\fBfail2ban \fR[\fB\-\-apply\fR]
+Show what an existing ufw or fail2ban setup would become.
+Nothing is changed without
+.BR \-\-apply .
+The files of the other programs are only read as data.
+.SH OPTIONS
+.TP
+.BI \-\-config\-dir " DIR"
+Configuration directory (default
+.IR /etc/fwg ,
+environment
+.BR FWG_CONFIG_DIR ).
+.TP
+.BI \-\-share\-dir " DIR"
+Where shipped files live (default
+.IR /usr/share/fwg ).
+.TP
+.BI \-\-socket " PATH"
+The fwgd control socket (default
+.IR /run/fwg/fwgd.sock ,
+environment
+.BR FWG_SOCKET ).
+.TP
+.BI \-\-confirm " SECS"
+Roll a rule change back after
+.I SECS
+seconds unless
+.B fwg confirm
+runs first. This protects against locking yourself out over SSH.
+Needs
+.BR fwgd (8)
+running, because fwgd carries out the rollback.
+.TP
+.B \-h\fR, \fB\-\-help
+Print help.
+.TP
+.B \-V\fR, \fB\-\-version
+Print the version.
+.SH EXAMPLES
+.nf
+fwg allow 22/tcp
+fwg allow from 10.0.0.0/8 to any port 5432 proto tcp comment 'office db'
+fwg limit 22/tcp
+fwg default deny incoming
+fwg enable \-\-confirm 60
+fwg nat masquerade out on eth0 from 10.0.0.0/24
+fwg nat forward 8080/tcp to 10.0.0.5 port 80
+fwg status \-\-numbered
+fwg ban 192.0.2.7 \-\-time 1d
+.fi
+.SH FILES
+.TP
+.I /etc/fwg/rules.toml
+The saved rules.
+.TP
+.I /etc/fwg/apps/, /usr/share/fwg/apps/
+Application profiles (local ones first).
+.TP
+.I /run/fwg/fwgd.sock
+Control socket of fwgd.
+.SH SEE ALSO
+.BR fwgd (8),
+.BR nft (8)
+.SH AUTHORS
+fwg contributors. Project page: https://github.com/sudo-py-dev/fwg
+.SH LICENSE
+MIT or Apache-2.0, at your choice.

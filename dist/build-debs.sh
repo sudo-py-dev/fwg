@@ -30,6 +30,9 @@ for name in fwg fwgd; do
   install -D -m 0755 "target/release/$name" "$pkg/usr/sbin/$name"
   strip --strip-unneeded "$pkg/usr/sbin/$name"
   install -D -m 0644 "dist/$name.service" "$pkg/usr/lib/systemd/system/$name.service"
+  install -d -m 0755 "$pkg/usr/share/man/man8"
+  gzip -9n -c "dist/man/$name.8" > "$pkg/usr/share/man/man8/$name.8.gz"
+  chmod 0644 "$pkg/usr/share/man/man8/$name.8.gz"
   install -d -m 0755 "$pkg/DEBIAN" "$doc"
   {
     printf 'fwg is licensed under either the MIT or Apache License, Version 2.0.\n\n'
