@@ -1,4 +1,4 @@
-//! Runs `tests/netns/traffic.sh` and `tests/netns/route.sh`: real traffic through the
+//! Runs `traffic.sh`, `route.sh` and `nat.sh` (in `tests/netns/`): real traffic through the
 //! real `fwg` binary, inside an unprivileged network namespace (never the host firewall).
 //!
 //! Skipped when unprivileged namespaces are unavailable, unless
@@ -17,6 +17,11 @@ fn real_traffic_in_network_namespace() {
 #[test]
 fn route_rules_with_real_forwarded_traffic() {
     run_script("route.sh");
+}
+
+#[test]
+fn nat_rules_with_real_forwarded_traffic() {
+    run_script("nat.sh");
 }
 
 fn run_script(name: &str) {
