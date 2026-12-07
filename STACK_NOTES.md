@@ -530,7 +530,7 @@ safe because journal entries from login users are dropped (§5).
 
 ## 9.5 Phase 4: route rules and NAT
 
-Two parts, one PR each.
+Two parts, one PR each. Part 1 is route rules, part 2 is NAT.
 
 ### Part 1: route rules (ufw-style `fwg route …`)
 
@@ -575,9 +575,40 @@ fwg delete route allow|deny|reject …       (or `fwg delete N`)
   (IPv4 and IPv6) between two namespaces through a router namespace; the `rules` and
   `import` VM checks in `vm/guest-checks.sh`; the `rules` fuzz target also parses route rules.
 
-### Part 2: NAT
+### Part 2: NAT (`fwg nat …`)
 
-Not built yet. Masquerade and port forwarding, in their own PR.
+```text
+fwg nat masquerade out on IF [from NETWORK] [comment TEXT]
+fwg nat forward [in on IF] PORT/PROTO to ADDRESS [port PORT] [comment TEXT]
+fwg nat delete N | masquerade … | forward …
+```
+
+- **Model.** NAT rules are their own list (`[[nat]]` in `rules.toml`, `kind = "masquerade"`
+  or `"forward"`), numbered apart from the filter rules and shown by `status` under
+  `NAT rules:`. Old files load unchanged. Stored rules are checked as strictly as typed
+  ones. Refused: port 0, a forward target that is unspecified, loopback or multicast, an
+  IPv6 masquerade source, and fields that do not belong to the kind. Ports are single
+  ports with TCP or UDP; port ranges and hairpin NAT are not built.
+- **Nft.** Chains in `inet fwg`, made only when needed: `prerouting` (type nat, dstnat)
+  for forwards, `postrouting` (type nat, srcnat) for masquerade. Masquerade matches
+  `oifname`, and `ip saddr` or `meta nfproto ipv4` (it is IPv4 only). A forward is
+  `[iifname] tcp|udp dport P dnat ip|ip6 to ADDR:PORT`.
+- **Filtering (§4).** NAT alone never creates a forward chain, so Docker, libvirt and LXD are
+  untouched. When the forward chain exists, each forward also gets
+  `ct status dnat <target address> <proto> dport <target port> accept` there, after the
+  route rules: with `default deny routed` the forward works without a second rule, and a
+  `route deny` for the target still wins. The accept is exactly the target, nothing wider.
+- **Kernel forwarding.** fwg does not change sysctl settings. When it adds a rule and
+  `net.ipv4.ip_forward` (or the IPv6 setting for an IPv6 target) is 0, it says so and
+  how to set it.
+- **Not covered.** A forward to an address on this machine goes through `input`, which the
+  incoming policy filters. NAT is not part of `fwg import ufw` (ufw keeps NAT in
+  `before.rules`; those are not read).
+- **Tests.** Parser and model unit tests with a seeded random test, JSON snapshots
+  `ruleset__nat_rules*.snap` loaded into real `nft`, CLI and app tests, and
+  `fwg/tests/netns/nat.sh`: real TCP and UDP through a router namespace for masquerade (a
+  server with no route back), forwards on IPv4 and IPv6 targets, interface matching,
+  `default deny|reject routed`, a route deny winning, reload, disable and delete.
 
 ## 10. Licence
 

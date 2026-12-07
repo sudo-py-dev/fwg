@@ -6,6 +6,7 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::nat::NatRule;
 use crate::rule::Rule;
 
 /// Rules file format version written by this build.
@@ -110,6 +111,17 @@ pub enum RuleSetError {
     /// No rule equal to the given one.
     #[error("no matching rule: {0}")]
     NoMatchingRule(Box<Rule>),
+    /// No NAT rule at that position.
+    #[error("no NAT rule number {number} (there are {count} NAT rules)")]
+    NoSuchNatRule {
+        /// Requested position.
+        number: RuleNumber,
+        /// Number of NAT rules.
+        count: usize,
+    },
+    /// No NAT rule equal to the given one.
+    #[error("no matching NAT rule: {0}")]
+    NoMatchingNatRule(Box<NatRule>),
 }
 
 /// Result of adding or inserting a rule.
@@ -134,6 +146,9 @@ pub struct RuleSet {
     pub defaults: Defaults,
     #[serde(default)]
     rules: Vec<Rule>,
+    /// Masquerading and port forwarding, numbered apart from `rules`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    nat: Vec<NatRule>,
 }
 
 impl Default for RuleSet {
@@ -144,6 +159,7 @@ impl Default for RuleSet {
             logging: false,
             defaults: Defaults::default(),
             rules: Vec::new(),
+            nat: Vec::new(),
         }
     }
 }
@@ -153,6 +169,49 @@ impl RuleSet {
     #[must_use]
     pub fn rules(&self) -> &[Rule] {
         &self.rules
+    }
+
+    /// NAT rules in the order they are loaded.
+    #[must_use]
+    pub fn nat(&self) -> &[NatRule] {
+        &self.nat
+    }
+
+    /// Appends a NAT rule unless an equal one exists; returns its position.
+    pub fn add_nat(&mut self, rule: NatRule) -> Added {
+        if let Some(existing) = self.nat.iter().position(|r| *r == rule) {
+            return Added::Exists(RuleNumber::from_index(existing));
+        }
+        self.nat.push(rule);
+        Added::New(RuleNumber::from_index(self.nat.len() - 1))
+    }
+
+    /// Removes and returns the NAT rule at `number`.
+    ///
+    /// # Errors
+    /// [`RuleSetError::NoSuchNatRule`] if `number` is past the end.
+    pub fn delete_nat(&mut self, number: RuleNumber) -> Result<NatRule, RuleSetError> {
+        if number.index() >= self.nat.len() {
+            return Err(RuleSetError::NoSuchNatRule {
+                number,
+                count: self.nat.len(),
+            });
+        }
+        Ok(self.nat.remove(number.index()))
+    }
+
+    /// Removes the NAT rule equal to `rule` and returns its former position.
+    ///
+    /// # Errors
+    /// [`RuleSetError::NoMatchingNatRule`] if there is none.
+    pub fn delete_matching_nat(&mut self, rule: &NatRule) -> Result<RuleNumber, RuleSetError> {
+        let index = self
+            .nat
+            .iter()
+            .position(|r| r == rule)
+            .ok_or_else(|| RuleSetError::NoMatchingNatRule(Box::new(rule.clone())))?;
+        self.nat.remove(index);
+        Ok(RuleNumber::from_index(index))
     }
 
     /// Position of a rule equal to `rule`.
