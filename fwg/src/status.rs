@@ -115,13 +115,17 @@ fn row(number: usize, rule: &Rule, numbered: bool) -> Row {
         // The interface belongs to the local side of the connection.
         let side = match rule.direction() {
             Direction::In => &mut to,
-            Direction::Out => &mut from,
+            Direction::Out | Direction::Route => &mut from,
         };
         let _ = write!(side, " on {iface}");
+    }
+    if let Some(iface) = rule.out_interface() {
+        let _ = write!(to, " on {iface}");
     }
     let direction = match rule.direction() {
         Direction::In => "IN",
         Direction::Out => "OUT",
+        Direction::Route => "FWD",
     };
     Row {
         number: if numbered {

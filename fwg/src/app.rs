@@ -18,7 +18,7 @@ use std::path::PathBuf;
 
 use fwg_core::{
     Action, Added, Apps, ConfigDir, PendingChange, Rule, RuleNumber, RuleSet, RuleSetError,
-    SHIPPED_APPS_DIR, WriteGuard, expand_app, parse_rule, uses_app,
+    SHIPPED_APPS_DIR, WriteGuard, expand_app, parse_route_rule, parse_rule, uses_app,
 };
 use fwg_nft::{Backend, build, roll_back, roll_back_if_due, teardown, unix_now};
 
@@ -166,7 +166,22 @@ impl<B: Backend> App<B> {
 
     /// `fwg allow|deny|reject|limit RULE`.
     pub fn add(&self, action: Action, words: &[String], out: &mut dyn Write) -> Result<()> {
-        let rules = self.rules_from(action, words)?;
+        self.add_kind(Kind::Plain, action, words, out)
+    }
+
+    /// `fwg route allow|deny|reject RULE`.
+    pub fn add_route(&self, action: Action, words: &[String], out: &mut dyn Write) -> Result<()> {
+        self.add_kind(Kind::Route, action, words, out)
+    }
+
+    fn add_kind(
+        &self,
+        kind: Kind,
+        action: Action,
+        words: &[String],
+        out: &mut dyn Write,
+    ) -> Result<()> {
+        let rules = self.rules_from(kind, action, words)?;
         self.change(out, |set| {
             let lines: Vec<String> = rules
                 .iter()
@@ -232,7 +247,29 @@ impl<B: Backend> App<B> {
         words: &[String],
         out: &mut dyn Write,
     ) -> Result<()> {
-        let rules = self.rules_from(action, words)?;
+        self.insert_kind(Kind::Plain, position, action, words, out)
+    }
+
+    /// `fwg route insert N ACTION RULE`.
+    pub fn insert_route(
+        &self,
+        position: RuleNumber,
+        action: Action,
+        words: &[String],
+        out: &mut dyn Write,
+    ) -> Result<()> {
+        self.insert_kind(Kind::Route, position, action, words, out)
+    }
+
+    fn insert_kind(
+        &self,
+        kind: Kind,
+        position: RuleNumber,
+        action: Action,
+        words: &[String],
+        out: &mut dyn Write,
+    ) -> Result<()> {
+        let rules = self.rules_from(kind, action, words)?;
         self.change(out, |set| {
             // In reverse at one position, so they end up in profile order.
             let mut skipped = Vec::new();
@@ -258,7 +295,7 @@ impl<B: Backend> App<B> {
         })
     }
 
-    /// `fwg delete N` or `fwg delete ACTION RULE`.
+    /// `fwg delete N`, `fwg delete ACTION RULE` or `fwg delete route ACTION RULE`.
     pub fn delete(&self, target: &[String], out: &mut dyn Write) -> Result<()> {
         if let [single] = target
             && let Ok(number) = single.parse::<RuleNumber>()
@@ -271,12 +308,17 @@ impl<B: Backend> App<B> {
         let Some((first, rest)) = target.split_first() else {
             bail!("nothing to delete");
         };
+        let (kind, first, rest) = match (first.as_str(), rest.split_first()) {
+            ("route", Some((first, rest))) => (Kind::Route, first, rest),
+            _ => (Kind::Plain, first, rest),
+        };
         let Ok(action) = ActionArg::from_str(first, false) else {
             bail!(
-                "expected a rule number, or an action (allow, deny, reject, limit) and a rule; got `{first}`"
+                "expected a rule number, or an action (allow, deny, reject, limit) and a rule, \
+                 or `route` before them for a route rule; got `{first}`"
             );
         };
-        let rules = self.rules_from(action.into(), rest)?;
+        let rules = self.rules_from(kind, action.into(), rest)?;
         self.change(out, |set| {
             let mut lines = Vec::new();
             for rule in &rules {
@@ -399,7 +441,10 @@ impl<B: Backend> App<B> {
 
     /// The rules that `words` describe: one, or one per port entry of an
     /// application profile. Profiles are only read when the words name one.
-    fn rules_from(&self, action: Action, words: &[String]) -> Result<Vec<Rule>> {
+    fn rules_from(&self, kind: Kind, action: Action, words: &[String]) -> Result<Vec<Rule>> {
+        if kind == Kind::Route {
+            return Ok(vec![parse_route_rule(action, words)?]);
+        }
         if !uses_app(words) {
             return Ok(vec![parse_rule(action, words)?]);
         }
@@ -474,6 +519,15 @@ impl<B: Backend> App<B> {
         }
         Ok(())
     }
+}
+
+/// Which grammar the words of a rule follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// `allow 22/tcp`, `deny out 25`.
+    Plain,
+    /// `route allow in on eth0 out on eth1`.
+    Route,
 }
 
 /// A rule with the profile it came from, e.g. `allow 22/tcp (OpenSSH)`.
@@ -646,6 +700,113 @@ mod tests {
         assert!(err.contains("ufw is enabled"), "{err}");
         h.run(|a, o| a.enable(true, o)).unwrap();
         assert!(h.rules().enabled);
+    }
+
+    #[test]
+    fn route_rules_are_added_inserted_and_deleted() {
+        let h = Harness::new(Environment::default());
+        let out = h
+            .run(|a, o| {
+                a.add_route(
+                    Action::Allow,
+                    &words("in on eth0 out on eth1 to any port 80 proto tcp"),
+                    o,
+                )
+            })
+            .unwrap();
+        assert!(
+            out.contains("Rule 1 added: route allow in on eth0 out on eth1 80/tcp"),
+            "{out}"
+        );
+        h.run(|a, o| a.add(Action::Allow, &words("22/tcp"), o))
+            .unwrap();
+        let out = h
+            .run(|a, o| {
+                a.insert_route(
+                    RuleNumber::from_index(0),
+                    Action::Deny,
+                    &words("in on eth1"),
+                    o,
+                )
+            })
+            .unwrap();
+        assert!(
+            out.contains("Rule inserted as 1: route deny in on eth1"),
+            "{out}"
+        );
+        assert_eq!(h.rules().rules().len(), 3);
+
+        let out = h
+            .run(|a, o| a.add_route(Action::Deny, &words("in on eth1"), o))
+            .unwrap();
+        assert!(out.contains("Skipped: rule 1 is already"), "{out}");
+
+        // A plain rule with the same words is a different rule.
+        assert!(
+            h.run(|a, o| a.add(Action::Deny, &words("on eth1"), o))
+                .is_ok()
+        );
+        assert_eq!(h.rules().rules().len(), 4);
+
+        let out = h
+            .run(|a, o| {
+                a.delete(
+                    &words("route allow in on eth0 out on eth1 to any port 80 proto tcp"),
+                    o,
+                )
+            })
+            .unwrap();
+        assert!(out.contains("Rule 2 deleted: route allow"), "{out}");
+        // Without `route` it names a plain rule, which does not exist.
+        assert!(
+            h.run(|a, o| a.delete(&words("deny out on eth1"), o))
+                .is_err()
+        );
+        h.run(|a, o| a.delete(&words("route deny in on eth1"), o))
+            .unwrap();
+        assert_eq!(h.rules().rules().len(), 2);
+    }
+
+    #[test]
+    fn route_rules_refuse_limit_and_bad_words() {
+        let h = Harness::new(Environment::default());
+        let err = h
+            .run(|a, o| a.add_route(Action::Limit, &words("in on eth0"), o))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("limit is not supported for route rules"),
+            "{err}"
+        );
+        let err = h
+            .run(|a, o| a.add_route(Action::Allow, &words("in eth0"), o))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`in` needs a value"), "{err}");
+        assert!(h.rules().rules().is_empty());
+    }
+
+    #[test]
+    fn route_rules_reach_the_forward_chain_and_status() {
+        let h = Harness::new(Environment::default());
+        h.run(|a, o| a.enable(true, o)).unwrap();
+        h.run(|a, o| {
+            a.add_route(
+                Action::Allow,
+                &words("in on eth0 out on eth1 to any port 80 proto tcp comment web"),
+                o,
+            )
+        })
+        .unwrap();
+        assert_eq!(h.last_applied(), Some(build(&h.rules())));
+        let json = h.run(|a, o| a.show(o)).unwrap();
+        assert!(json.contains("\"forward\""), "{json}");
+        let out = h.run(|a, o| a.status(false, true, o)).unwrap();
+        let line = out.lines().find(|l| l.contains("FWD")).unwrap();
+        assert!(line.contains("80/tcp on eth1"), "{out}");
+        assert!(line.contains("ALLOW FWD"), "{out}");
+        assert!(line.contains("Anywhere on eth0"), "{out}");
+        assert!(line.contains("# web"), "{out}");
     }
 
     #[test]

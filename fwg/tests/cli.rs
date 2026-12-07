@@ -91,3 +91,53 @@ fn help_lists_commands_and_examples() {
         assert!(out.contains(word), "missing {word} in help:\n{out}");
     }
 }
+
+#[test]
+fn route_rules_end_to_end_without_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = stdout(fwg(&dir).args([
+        "route", "allow", "in", "on", "eth0", "out", "on", "eth1", "to", "any", "port", "80",
+        "proto", "tcp", "comment", "web",
+    ]));
+    assert!(
+        out.contains("Rule 1 added: route allow in on eth0 out on eth1 80/tcp comment \"web\""),
+        "{out}"
+    );
+    stdout(fwg(&dir).args(["route", "insert", "1", "deny", "in", "on", "eth1"]));
+
+    let rules = std::fs::read_to_string(dir.path().join("fwg/rules.toml")).unwrap();
+    assert!(rules.contains("direction = \"route\""), "{rules}");
+    assert!(rules.contains("out_interface = \"eth1\""), "{rules}");
+
+    let json = stdout(fwg(&dir).arg("show"));
+    assert!(json.contains("\"forward\""), "{json}");
+    assert!(json.contains("\"policy\": \"accept\""), "{json}");
+
+    let out = stdout(fwg(&dir).args(["delete", "route", "deny", "in", "on", "eth1"]));
+    assert!(
+        out.contains("Rule 1 deleted: route deny in on eth1"),
+        "{out}"
+    );
+    stdout(fwg(&dir).args(["delete", "1"]));
+    let json = stdout(fwg(&dir).arg("show"));
+    assert!(
+        !json.contains("\"forward\""),
+        "no route rules, no forward chain:\n{json}"
+    );
+}
+
+#[test]
+fn route_rules_report_mistakes() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = stderr_of_failure(fwg(&dir).args(["route", "limit", "in", "on", "eth0"]));
+    assert!(
+        err.contains("limit is not supported for route rules"),
+        "{err}"
+    );
+    let err = stderr_of_failure(fwg(&dir).args(["route", "allow", "in", "eth0"]));
+    assert!(err.contains("`in` needs a value"), "{err}");
+    let err = stderr_of_failure(fwg(&dir).args(["route", "allow"]));
+    assert!(!err.is_empty());
+    // Plain rules have no second interface.
+    stderr_of_failure(fwg(&dir).args(["allow", "in", "on", "eth0", "out", "on", "eth1"]));
+}

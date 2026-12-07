@@ -17,7 +17,7 @@ use fwg_core::ConfigDir;
 use fwg_nft::{ActiveBan, Backend, Batch, Nft, NftError, TableRef};
 
 use crate::app::App;
-use crate::cli::{AppCmd, Cli, Cmd, ImportCmd, JailCmd};
+use crate::cli::{AppCmd, Cli, Cmd, ImportCmd, JailCmd, RouteCmd};
 use crate::client::Client;
 use crate::safety::Environment;
 
@@ -73,6 +73,17 @@ fn run(cli: Cli) -> Result<()> {
             action,
             rule,
         } => app.insert(position, action.into(), &rule.words, out),
+        Cmd::Route { command } => match command {
+            RouteCmd::Insert {
+                position,
+                action,
+                rule,
+            } => app.insert_route(position, action.into(), &rule.words, out),
+            other => {
+                let (action, words) = other.action_and_words();
+                app.add_route(action, words, out)
+            }
+        },
         Cmd::Delete { target } => app.delete(&target, out),
         Cmd::Default { policy, direction } => app.default_policy(policy, direction, out),
         Cmd::Logging { state } => app.logging(state, out),

@@ -57,11 +57,7 @@ pub fn parse_route_rule<S: AsRef<str>>(action: Action, args: &[S]) -> Result<Rul
     parse_any(action, args, true)
 }
 
-fn parse_any<S: AsRef<str>>(
-    action: Action,
-    args: &[S],
-    route: bool,
-) -> Result<Rule, ParseError> {
+fn parse_any<S: AsRef<str>>(action: Action, args: &[S], route: bool) -> Result<Rule, ParseError> {
     let mut words = Words::new(args);
     let mut parts = RuleParts {
         action: Some(action),

@@ -37,10 +37,7 @@ fn route_rules() -> RuleSet {
         &mut set,
         &[
             (Allow, "in|on|eth0|out|on|eth1|comment|lan to wan"),
-            (
-                Deny,
-                "in|on|eth1|out|on|eth0|proto|tcp|to|10.0.0.5|port|22",
-            ),
+            (Deny, "in|on|eth1|out|on|eth0|proto|tcp|to|10.0.0.5|port|22"),
             (Reject, "out|on|wg0|from|10.0.0.0/8"),
             (Allow, "in|on|eth0|443/tcp"),
             (Allow, "from|2001:db8::/32|to|2001:db8:1::/48|port|80,443"),
@@ -54,7 +51,10 @@ fn route_rules_default_deny() -> RuleSet {
     set.defaults.routed = RoutedPolicy::Deny;
     route_ruleset(
         &mut set,
-        &[(Action::Allow, "in|on|eth0|out|on|eth1|proto|tcp|to|any|port|80")],
+        &[(
+            Action::Allow,
+            "in|on|eth0|out|on|eth1|proto|tcp|to|any|port|80",
+        )],
     );
     set
 }
