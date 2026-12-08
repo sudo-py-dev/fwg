@@ -31,6 +31,11 @@ license-files = [{ path = "LICENSE", hash = 0x0fb72a18 }]
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# chrono is unmaintained (RUSTSEC-2026-0543). Use jiff for dates and times. It is in the
+# lockfile only through turso_core and turso_ext (Turso); nothing in this repo may depend on it directly.
+deny = [
+  { crate = "chrono", wrappers = ["turso_core", "turso_ext"], reason = "unmaintained, use jiff" },
+]
 
 [sources]
 unknown-registry = "deny"
